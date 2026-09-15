@@ -122,4 +122,6 @@ surveyor must supply the boundary, the seal and the certification.
 
 Kansas Office of Revisor of Statutes, Kansas Legislature, KSLS Minimum Standards (Dec 2025 edition),
 Johnson County Planning/PW/ROD/County Clerk documents, Kansas Geological Survey PIC-20, and 2024
-Kansas Session Laws Ch. 12 (SB 424). See `docs/` for the cited requirement set.
+Kansas Session Laws Ch. 12 (SB 424). The cited requirement set is in `references/` — state law,
+KSLS/K.A.R. survey standards, the Johnson County checklist, and the gap list this build was scoped
+from. `docs/` holds the same requirement set as a printable review document.
