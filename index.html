@@ -1,0 +1,543 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PlotBot — Schlagel &amp; Associates</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Lato:wght@400;600;700&family=Open+Sans:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<style>
+  :root {
+    --schlagel-blue: #0064a8;
+    --schlagel-gray: #636467;
+    --gray-light: #d1d3d4;
+    --gray-bg: #f5f5f5;
+    --gray-page: #f7f7f7;
+    --black: #111111;
+    --white: #ffffff;
+    --font-body: 'Open Sans', sans-serif;
+    --font-heading: 'Lato', sans-serif;
+    --shadow: 0 1px 3px rgba(0,0,0,0.08);
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    font-family: var(--font-body);
+    font-size: 16px;
+    color: var(--black);
+    line-height: 1.6;
+    background: var(--white);
+  }
+
+  /* ── Top Bar ── */
+  .top-bar {
+    background: var(--schlagel-blue);
+    color: var(--white);
+    font-size: 13px;
+    padding: 6px 0;
+    text-align: center;
+    letter-spacing: 0.5px;
+  }
+
+  /* ── Header ── */
+  .site-header {
+    background: var(--white);
+    border-bottom: 1px solid #e8e8e8;
+    padding: 16px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    max-width: 1200px;
+    margin: 0 auto;
+  }
+  .logo {
+    font-family: var(--font-heading);
+    font-weight: 700;
+    font-size: 24px;
+    color: var(--schlagel-blue);
+    letter-spacing: -0.5px;
+  }
+  .logo span {
+    color: var(--schlagel-gray);
+    font-weight: 400;
+    font-size: 16px;
+    display: block;
+    letter-spacing: 1px;
+  }
+  .nav-links {
+    display: flex;
+    gap: 32px;
+    list-style: none;
+  }
+  .nav-links a {
+    font-family: var(--font-heading);
+    font-weight: 600;
+    font-size: 14px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    color: var(--schlagel-blue);
+    text-decoration: none;
+    transition: color 0.15s;
+  }
+  .nav-links a:hover { color: var(--schlagel-gray); }
+
+  /* ── Hero ── */
+  .hero {
+    background: var(--schlagel-blue);
+    color: var(--white);
+    padding: 48px 24px;
+    text-align: center;
+  }
+  .hero h1 {
+    font-family: var(--font-heading);
+    font-weight: 600;
+    font-size: 32px;
+    margin-bottom: 8px;
+  }
+  .hero p {
+    font-size: 16px;
+    opacity: 0.85;
+    max-width: 600px;
+    margin: 0 auto;
+  }
+
+  /* ── Search Section ── */
+  .search-section {
+    max-width: 900px;
+    margin: -24px auto 0;
+    padding: 0 24px;
+    position: relative;
+    z-index: 2;
+  }
+  .search-bar {
+    display: flex;
+    background: var(--white);
+    border: 1px solid var(--gray-light);
+    border-radius: 4px;
+    box-shadow: var(--shadow);
+    overflow: hidden;
+  }
+  .search-bar input {
+    flex: 1;
+    border: none;
+    font-family: var(--font-body);
+    font-size: 16px;
+    padding: 14px 18px;
+    outline: none;
+    color: var(--black);
+  }
+  .search-bar input::placeholder { color: #999; }
+  .search-bar button {
+    background: var(--schlagel-blue);
+    color: var(--white);
+    border: none;
+    font-family: var(--font-heading);
+    font-weight: 600;
+    font-size: 14px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    padding: 0 32px;
+    cursor: pointer;
+    transition: background 0.15s;
+  }
+  .search-bar button:hover { background: #00528a; }
+  .search-bar button:disabled { opacity: 0.6; cursor: default; }
+
+  .example-hint {
+    margin-top: 8px;
+    font-size: 12px;
+    color: #999;
+    text-align: center;
+  }
+  .example-hint a {
+    color: var(--schlagel-blue);
+    text-decoration: none;
+    cursor: pointer;
+  }
+  .example-hint a:hover { text-decoration: underline; }
+
+  /* ── Loading ── */
+  .loading {
+    display: none;
+    text-align: center;
+    padding: 40px;
+    color: var(--schlagel-gray);
+  }
+  .loading.active { display: block; }
+  .loading .spinner {
+    width: 32px; height: 32px;
+    border: 3px solid var(--gray-light);
+    border-top-color: var(--schlagel-blue);
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+    margin: 0 auto 14px;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* ── Results ── */
+  .results {
+    display: none;
+    max-width: 900px;
+    margin: 0 auto;
+    padding: 32px 24px 80px;
+  }
+  .results.active { display: block; }
+
+  .error-msg {
+    background: #fef2f2;
+    border: 1px solid #fecaca;
+    border-radius: 4px;
+    padding: 16px 20px;
+    color: #dc2626;
+    font-size: 14px;
+    margin-bottom: 24px;
+  }
+
+  /* ── Section Card ── */
+  .section-card {
+    background: var(--white);
+    border: 1px solid var(--gray-light);
+    border-radius: 4px;
+    margin-bottom: 16px;
+    box-shadow: var(--shadow);
+    overflow: hidden;
+  }
+  .section-head {
+    background: var(--gray-bg);
+    padding: 14px 20px;
+    border-bottom: 1px solid var(--gray-light);
+    font-family: var(--font-heading);
+    font-weight: 600;
+    font-size: 15px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    color: var(--schlagel-blue);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .section-head .icon { font-size: 18px; }
+  .section-body {
+    padding: 16px 20px;
+    font-size: 15px;
+    line-height: 1.7;
+  }
+  .kv {
+    display: flex;
+    justify-content: space-between;
+    padding: 4px 0;
+    border-bottom: 1px solid #f0f0f0;
+  }
+  .kv:last-child { border-bottom: none; }
+  .kv-label { color: var(--schlagel-gray); font-size: 13px; min-width: 140px; }
+  .kv-value { font-weight: 600; color: var(--black); text-align: right; }
+
+  .list-item {
+    font-size: 14px;
+    padding: 3px 0;
+    color: var(--black);
+  }
+  .list-item .dim { color: var(--schlagel-gray); font-size: 12px; }
+
+  /* Badges */
+  .badge {
+    display: inline-block;
+    padding: 3px 10px;
+    border-radius: 3px;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+  }
+  .badge-ok { background: #e6f4ea; color: #1e7e34; }
+  .badge-warn { background: #fef7e0; color: #b85c00; }
+  .badge-danger { background: #fce8e6; color: #c5221f; }
+
+  /* Map */
+  .map-wrap {
+    height: 260px;
+    margin-bottom: 12px;
+    border: 1px solid var(--gray-light);
+    border-radius: 4px;
+    overflow: hidden;
+  }
+  #map { height: 100%; }
+
+  /* Footer */
+  .site-footer {
+    background: #000;
+    color: #999;
+    font-size: 13px;
+    text-align: center;
+    padding: 18px 24px;
+    margin-top: 60px;
+  }
+  .site-footer a { color: var(--schlagel-blue); }
+
+  /* Print */
+  @media print {
+    .top-bar, .site-header, .hero, .search-section, .site-footer { display: none; }
+    body { font-size: 13px; }
+    .results { padding-top: 16px; }
+    .section-card { box-shadow: none; border: 1px solid #ccc; }
+  }
+</style>
+</head>
+<body>
+
+<div class="top-bar">ALTA Survey Intelligence &bull; Johnson County, Kansas</div>
+
+<header class="site-header">
+  <div class="logo">
+    PlotBot
+    <span>Schlagel &amp; Associates</span>
+  </div>
+  <ul class="nav-links">
+    <li><a href="#">Report</a></li>
+    <li><a href="#">History</a></li>
+    <li><a href="#">About</a></li>
+  </ul>
+</header>
+
+<section class="hero">
+  <h1>ALTA Survey Report</h1>
+  <p>Enter an address to compile flood zone, PLSS, soils, monuments, utilities, and watershed data from Johnson County live GIS services.</p>
+</section>
+
+<div class="search-section">
+  <div class="search-bar">
+    <input type="text" id="addr" placeholder="Enter address or property ID..." autofocus autocomplete="off">
+    <button id="searchBtn" onclick="search()">Generate Report</button>
+  </div>
+  <div class="example-hint">
+    Input a Johnson County address
+  </div>
+</div>
+
+<div class="loading" id="loading">
+  <div class="spinner"></div>
+  Compiling survey data&hellip;
+</div>
+
+<div class="results" id="results"></div>
+
+<footer class="site-footer">
+  &copy; 2026 &bull; Built by TG
+</footer>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+let map = null;
+
+document.getElementById('addr').addEventListener('keydown', e => {
+  if (e.key === 'Enter') search();
+});
+
+function fill(addr) {
+  document.getElementById('addr').value = addr;
+  search();
+}
+
+async function search() {
+  const addr = document.getElementById('addr').value.trim();
+  if (!addr) return;
+
+  document.getElementById('loading').classList.add('active');
+  document.getElementById('results').classList.remove('active');
+  document.getElementById('results').innerHTML = '';
+  document.getElementById('searchBtn').disabled = true;
+
+  try {
+    const resp = await fetch('/query', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({address: addr})
+    });
+    const data = await resp.json();
+    if (data.error) { showError(data.error); }
+    else { renderReport(data); }
+  } catch (err) {
+    showError('Cannot connect to PlotBot server. Is it running?');
+  } finally {
+    document.getElementById('loading').classList.remove('active');
+    document.getElementById('searchBtn').disabled = false;
+  }
+}
+
+function showError(msg) {
+  document.getElementById('results').innerHTML =
+    `<div class="error-msg">${escapeHtml(msg)}</div>`;
+  document.getElementById('results').classList.add('active');
+}
+
+function renderReport(r) {
+  const g = r.geocode;
+  const f = r.flood;
+  const soils = r.soils;
+  const mons = r.monuments;
+  const corners = r.section_corners;
+  const plss = r.plss;
+  const ws = r.watershed;
+  const utils = r.utilities;
+  const bfe = r.bfe;
+
+  let html = '';
+
+  // ── Location ──
+  let locBody = '';
+  locBody += kv('Address', g.address);
+  locBody += kv('City', g.city);
+  locBody += kv('County', g.county);
+  locBody += kv('Match Score', g.score + '/100 — ' + g.addr_type);
+  locBody += kv('Coordinates', `${g.x?.toFixed(0)}, ${g.y?.toFixed(0)} ft`);
+  locBody += `<div class="map-wrap"><div id="map"></div></div>`;
+  html += section('map-marker', 'Location', locBody);
+
+  // ── Flood ──
+  let floodBody = '';
+  if (!f.in_flood_zone) {
+    floodBody += `<div style="margin-bottom:10px"><span class="badge badge-ok">Not in Flood Zone</span> Outside 1% annual chance floodplain.</div>`;
+  } else if (f.sfha) {
+    floodBody += `<div style="margin-bottom:10px"><span class="badge badge-danger">SFHA — Flood Zone</span> ${f.summary}</div>`;
+  } else {
+    floodBody += `<div style="margin-bottom:10px"><span class="badge badge-warn">Flood Zone — Non-SFHA</span> ${f.summary}</div>`;
+  }
+  for (const z of (f.flood_zones || [])) {
+    floodBody += `<div class="list-item"><strong>Zone ${z.zone}</strong> — ${z.zone_desc || ''}`;
+    if (z.static_bfe) floodBody += ` &bull; BFE: ${z.static_bfe} ft`;
+    floodBody += '</div>';
+  }
+  if (bfe.bfe_lines && bfe.bfe_lines.length) {
+    floodBody += `<div class="list-item dim">BFE lines nearby: ${bfe.count}</div>`;
+  }
+  html += section('water', 'FEMA Flood Zone', floodBody);
+
+  // ── PLSS ──
+  let plssBody = '';
+  if (plss.sections && plss.sections.length) {
+    const s = plss.sections[0];
+    if (s.section) plssBody += kv('Section', s.section);
+    if (s.township) plssBody += kv('Township', s.township);
+    if (s.range) plssBody += kv('Range', s.range);
+    if (s.pls_twp_rng) plssBody += kv('T-R-S', s.pls_twp_rng);
+  }
+  if (plss.quarters && plss.quarters.length && plss.quarters[0].qq) {
+    plssBody += kv('Quarter Section', plss.quarters[0].qq);
+  }
+  if (!plssBody) plssBody = '<div style="color:#999">No PLSS data</div>';
+  html += section('crosshairs', 'PLSS / Legal Description', plssBody);
+
+  // ── Soils ──
+  let soilsBody = '';
+  if (soils.soils && soils.soils.length) {
+    soilsBody += `<div style="margin-bottom:8px">${soils.count} soil type(s) at this location:</div>`;
+    for (const s of soils.soils) {
+      const name = s.muname || s.compname || s.MUSYM || s.MUSYM_NAME || s.Mapunit_name || '';
+      if (name) soilsBody += `<div class="list-item">${escapeHtml(String(name))}</div>`;
+    }
+  } else {
+    soilsBody = '<div style="color:#999">No soil data returned</div>';
+  }
+  html += section('leaf', 'Soils (SSURGO)', soilsBody);
+
+  // ── Monuments ──
+  let monBody = `<div style="margin-bottom:6px"><strong>${mons.count}</strong> monument(s) — ${mons.radius_ft} ft radius</div>`;
+  for (const m of (mons.monuments || []).slice(0, 5)) {
+    const name = m.Point_Name || m.NAME || '';
+    const coord = m.Coordinate || '';
+    const type = m.Type_ || '';
+    const desc = m.Monument_D || '';
+    let label = name ? `${name} (${coord})` : coord;
+    if (type) label += ` [${type}]`;
+    monBody += `<div class="list-item">${escapeHtml(label)}</div>`;
+    if (desc) monBody += `<div class="list-item dim">${escapeHtml(desc)}</div>`;
+  }
+  monBody += `<div style="margin-top:12px"><strong>${corners.count}</strong> section corner(s) — ${corners.radius_ft} ft radius</div>`;
+  for (const c of (corners.section_corners || []).slice(0, 5)) {
+    const coord = c.Coordinate || '';
+    const desc = c.Monument_D || '';
+    monBody += `<div class="list-item">${escapeHtml(coord)}</div>`;
+    if (desc) monBody += `<div class="list-item dim">${escapeHtml(desc)}</div>`;
+  }
+  html += section('map-pin', 'Survey Monuments', monBody);
+
+  // ── Watershed ──
+  let wsBody = '';
+  if (ws.watersheds && ws.watersheds.length) {
+    const w = ws.watersheds[0];
+    const name = w.NAME || w.WATERSHED_NAME || w.WSHED_NAME || 'Unknown';
+    const acres = w.ACRES;
+    wsBody += kv('Watershed', name + (acres ? ` (${Number(acres).toLocaleString()} acres)` : ''));
+  }
+  if (ws.sub_watersheds && ws.sub_watersheds.length) {
+    const sw = ws.sub_watersheds[0];
+    const name = sw.WSHED_COMP || sw.SUB_WSHED_ID || sw.NAME || 'Unknown';
+    wsBody += kv('Sub-Watershed', name);
+  }
+  if (!wsBody) wsBody = '<div style="color:#999">No watershed data</div>';
+  html += section('droplet', 'Watershed', wsBody);
+
+  // ── Utilities ──
+  let utilBody = '';
+  for (const [key, areas] of Object.entries(utils)) {
+    if (areas && areas.length) {
+      const provider = areas[0].PROVIDERNAME || areas[0].ProviderName ||
+                       areas[0].PROVIDER || areas[0].NAME || 'Unknown';
+      utilBody += kv(key.charAt(0).toUpperCase() + key.slice(1), provider + ' ✓');
+    } else {
+      utilBody += `<div class="kv"><span class="kv-label">${key.charAt(0).toUpperCase() + key.slice(1)}</span><span class="badge badge-warn">No data</span></div>`;
+    }
+  }
+  if (!utilBody) utilBody = '<div style="color:#999">No utility data</div>';
+  html += section('zap', 'Utility Service Areas', utilBody);
+
+  // ── Footer ──
+  html += `<div style="text-align:center;padding:20px 0;font-size:12px;color:var(--schlagel-gray)">
+    Report generated in ${r.query_time_sec}s &bull; ${r.generated_at || ''}
+  </div>`;
+
+  document.getElementById('results').innerHTML = html;
+  document.getElementById('results').classList.add('active');
+
+  // Map
+  setTimeout(() => {
+    const mapEl = document.getElementById('map');
+    if (!mapEl) return;
+    if (map) { map.remove(); map = null; }
+    const lat = 38.85 + (g.y - 200000) * 0.000003;
+    const lon = -94.82 + (g.x - 2200000) * 0.000004;
+    map = L.map('map').setView([lat, lon], 16);
+    L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', {
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OSM</a>',
+      maxZoom: 19
+    }).addTo(map);
+    L.circleMarker([lat, lon], { radius: 8, color: '#0064a8', fillColor: '#0064a8', fillOpacity: 0.5, weight: 2 })
+     .addTo(map).bindPopup(g.address);
+    map.invalidateSize();
+  }, 100);
+}
+
+function section(icon, title, body) {
+  const icons = {
+    'map-marker': '📍', 'water': '🌊', 'crosshairs': '📐', 'leaf': '🌱',
+    'map-pin': '📍', 'droplet': '💧', 'zap': '⚡'
+  };
+  return `<div class="section-card">
+    <div class="section-head"><span class="icon">${icons[icon]||'•'}</span>${escapeHtml(title)}</div>
+    <div class="section-body">${body}</div>
+  </div>`;
+}
+
+function kv(label, value) {
+  return `<div class="kv"><span class="kv-label">${label}</span><span class="kv-value">${escapeHtml(String(value))}</span></div>`;
+}
+
+function escapeHtml(str) {
+  const d = document.createElement('div');
+  d.textContent = str || '';
+  return d.innerHTML;
+}
+</script>
+</body>
+</html>
