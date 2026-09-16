@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Portal v1 - Utilitarian Tool</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body { font-family: system-ui, -apple-system, sans-serif; }
+        .result { display: none; }
+    </style>
+</head>
+<body class="bg-zinc-950 text-zinc-100 min-h-screen">
+    <div class="max-w-6xl mx-auto p-8">
+        <div class="flex justify-between items-center mb-8">
+            <div>
+                <h1 class="text-4xl font-bold text-emerald-400">PlotBot JoCo</h1>
+                <p class="text-zinc-400">Smart plat portal • Public data only</p>
+            </div>
+            <div class="bg-red-950 border border-red-800 text-red-400 px-4 py-2 rounded text-sm max-w-xs">
+                DEMO ONLY — Not a legal survey. Self-audit is honest. Licensed surveyor required for filing.
+            </div>
+        </div>
+
+        <div class="grid grid-cols-12 gap-8">
+            <!-- Input -->
+            <div class="col-span-5 bg-zinc-900 rounded-2xl p-8">
+                <h2 class="text-xl font-semibold mb-6">Enter Address</h2>
+                <input id="address" type="text" value="123 Main St, JoCo" 
+                       class="w-full bg-zinc-800 border border-zinc-700 rounded-xl px-5 py-4 text-lg focus:outline-none focus:border-emerald-500">
+                
+                <div class="mt-6 flex gap-3">
+                    <button onclick="useExample('3155 S Ferguson')" 
+                            class="flex-1 bg-zinc-800 hover:bg-zinc-700 px-4 py-3 rounded-xl text-sm">Example 1</button>
+                    <button onclick="useExample('14920 W 107th')" 
+                            class="flex-1 bg-zinc-800 hover:bg-zinc-700 px-4 py-3 rounded-xl text-sm">Example 2</button>
+                </div>
+
+                <button onclick="generatePlat()" 
+                        class="mt-8 w-full bg-emerald-500 hover:bg-emerald-600 text-black font-semibold py-5 rounded-2xl text-lg transition">
+                    GENERATE PLAT
+                </button>
+            </div>
+
+            <!-- Results -->
+            <div id="results" class="result col-span-7 bg-zinc-900 rounded-2xl p-8">
+                <div class="flex justify-between mb-6">
+                    <h2 class="text-2xl font-semibold">Results for <span id="result-address" class="text-emerald-400"></span></h2>
+                    <div class="text-emerald-400 text-sm pt-1">Audit: 12 PASS • 7 FAIL • 3 UNKNOWN</div>
+                </div>
+                
+                <div class="bg-black rounded-xl aspect-video flex items-center justify-center mb-8 border border-zinc-700">
+                    <div class="text-center">
+                        <div class="text-6xl mb-2">🗺️</div>
+                        <p class="text-zinc-400">Plat Preview (DXF rendered as image)</p>
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-3 gap-4">
+                    <a href="#" class="block bg-zinc-800 hover:bg-zinc-700 p-6 rounded-2xl text-center">
+                        <div class="text-2xl mb-2">📄</div>
+                        <div class="font-medium">Download PDF</div>
+                    </a>
+                    <a href="#" class="block bg-zinc-800 hover:bg-zinc-700 p-6 rounded-2xl text-center">
+                        <div class="text-2xl mb-2">📐</div>
+                        <div class="font-medium">Download DXF</div>
+                    </a>
+                    <a href="#" class="block bg-zinc-800 hover:bg-zinc-700 p-6 rounded-2xl text-center">
+                        <div class="text-2xl mb-2">📋</div>
+                        <div class="font-medium">View Audit</div>
+                    </a>
+                </div>
+
+                <div class="mt-8 text-xs text-zinc-500 border-t border-zinc-800 pt-6">
+                    Legal description and coordinate data also generated. All from public sources. 
+                    Real parcel geometry pending AIMS token.
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        function useExample(addr) {
+            document.getElementById('address').value = addr;
+        }
+        
+        function generatePlat() {
+            const addr = document.getElementById('address').value || "JoCo address";
+            document.getElementById('result-address').textContent = addr;
+            document.getElementById('results').style.display = 'block';
+            window.scrollTo({ top: document.getElementById('results').offsetTop - 100, behavior: 'smooth' });
+        }
+        
+        // Tailwind script run
+        tailwind.config = { content: [], theme: { extend: {} } }
+    </script>
+</body>
+</html>

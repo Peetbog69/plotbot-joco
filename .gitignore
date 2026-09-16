@@ -4,3 +4,8 @@ __pycache__/
 output/
 *.bak
 *.bak-*
+
+# Test and run artifacts
+test-run-joco/
+pipeline-run.log
+
