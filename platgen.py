@@ -49,7 +49,7 @@ from typing import Any, Optional
 import geodesy as g
 
 SHEET_W, SHEET_H = 30.0, 36.0          # inches — JoCo max 30x36
-FT_PER_INCH_CHOICES = [20, 30, 50, 100, 200]   # KSLS/JoCo: 50/100/200 typical
+FT_PER_INCH_CHOICES = [10, 20, 30, 40, 50, 60, 100, 200]   # standard engineering scales
 PLAT_NAME_DEFAULT = "AMPERSAND TRACT"
 
 # Layer names (shared by both renderers so the DXF is self-documenting)
@@ -104,17 +104,70 @@ def op_rect(layer, x, y, w, h, lw=0.5, color="#000000", ls="-"):
 
 def choose_scale(width_ft: float, height_ft: float, map_w_in: float, map_h_in: float) -> float:
     """
-    Pick a scale from the survey-plat set (50/100/200 ft per inch, plus finer
-    and coarser neighbours) that fits the tract in the map window with room for
-    bearing/dimension text outside the boundary.
+    Pick a standard engineering scale (10/20/30/40/50/60/100/200 ft per inch)
+    that fills ~55-72% of the map window while leaving room for adjoining lots,
+    street rights-of-way, and exterior bearing/dimension callouts.
     """
-    usable_w = map_w_in * 0.62
-    usable_h = map_h_in * 0.62
+    usable_w = map_w_in * 0.72
+    usable_h = map_h_in * 0.72
     need = max(width_ft / usable_w, height_ft / usable_h)
     for s in FT_PER_INCH_CHOICES:
         if s >= need:
             return float(s)
     return float(math.ceil(need / 100.0) * 100)
+
+
+def _point_in_poly(pt: tuple[float, float], ring: list) -> bool:
+    """Ray-casting point-in-polygon check."""
+    if not ring or len(ring) < 3:
+        return False
+    x, y = pt[0], pt[1]
+    inside = False
+    n = len(ring)
+    j = n - 1
+    for i in range(n):
+        xi, yi = ring[i][0], ring[i][1]
+        xj, yj = ring[j][0], ring[j][1]
+        if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-12) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _hatch_polygon(poly_pts: list[tuple[float, float]], spacing: float = 0.085,
+                   angle_deg: float = 45.0) -> list[list[tuple[float, float]]]:
+    """Generate 45-degree architectural crosshatch segments clipped inside a polygon."""
+    if len(poly_pts) < 3:
+        return []
+    rad = math.radians(angle_deg)
+    ca, sa = math.cos(rad), math.sin(rad)
+
+    def rot(p):
+        return (p[0] * ca + p[1] * sa, -p[0] * sa + p[1] * ca)
+
+    def unrot(p):
+        return (p[0] * ca - p[1] * sa, p[0] * sa + p[1] * ca)
+
+    rpts = [rot(p) for p in poly_pts]
+    ys = [p[1] for p in rpts]
+    ymin, ymax = min(ys), max(ys)
+    segs: list[list[tuple[float, float]]] = []
+    y = ymin + spacing * 0.5
+    n = len(rpts)
+    while y < ymax:
+        xs: list[float] = []
+        for i in range(n):
+            x1, y1 = rpts[i]
+            x2, y2 = rpts[(i + 1) % n]
+            if (y1 <= y < y2) or (y2 <= y < y1):
+                t = (y - y1) / (y2 - y1)
+                xs.append(x1 + t * (x2 - x1))
+        xs.sort()
+        for k in range(0, len(xs) - 1, 2):
+            if xs[k + 1] - xs[k] > 0.03:
+                segs.append([unrot((xs[k], y)), unrot((xs[k + 1], y))])
+        y += spacing
+    return segs
 
 
 # ── sheet builder ──────────────────────────────────────────────────
@@ -276,37 +329,52 @@ def build_sheet(ctx: PlatContext) -> list[dict]:
         for cnt in ctx.contours[:45]:
             elev = cnt.get("elev")
             is_index = (elev is not None and int(round(float(elev))) % 10 == 0)
-            lw_c = 0.55 if is_index else 0.30
-            col_c = "#8b6914" if is_index else "#b59b6d"
+            lw_c = 0.70 if is_index else 0.38
+            col_c = "#6e5211" if is_index else "#9e8452"
             for path in cnt.get("paths", []):
                 for seg in clip_polyline_to_map(path, margin=0.20):
                     ops.append(op_line(L_CONTOUR, seg, lw=lw_c, color=col_c,
-                                       ls="-" if is_index else (0, (3, 2))))
+                                       ls="-" if is_index else (0, (4, 2))))
                     if elev is not None and elev not in labeled_elevs and len(seg) >= 3:
                         mid = seg[len(seg) // 2]
                         if in_map(mid, margin=0.8):
                             ops.append(op_text(L_CONTOUR, mid, f"{int(round(float(elev)))}'",
-                                               size=4.4, color="#7a5908"))
+                                               size=5.8, color="#5c4309", bold=is_index))
                             labeled_elevs.add(elev)
 
         # ── adjoining parcels / subdivisions (item 16, light dashed) ─
         labeled_adj: int = 0
+        t_cx, t_cy = g.centroid(ring)
+        tc_map = T((t_cx, t_cy))
+        mon_pts = [T(p) for p in (ring[:-1] if len(ring) > 1 else ring)]
+        placed_adj_pts: list[tuple[float, float]] = []
         for adj in ctx.adjoiners[:20]:
             aring = adj.get("ring") or []
             for seg in clip_polyline_to_map(aring, margin=0.15):
-                ops.append(op_line(L_ADJOINER, seg, lw=0.45, color="#757575",
-                                   ls=(0, (4, 3))))
-            if labeled_adj < 8 and aring:
+                ops.append(op_line(L_ADJOINER, seg, lw=0.60, color="#5e5a52",
+                                   ls=(0, (5, 3))))
+            if labeled_adj < 7 and aring:
                 cx_a, cy_a = adj.get("centroid", g.centroid(aring))
                 tp_a = T((cx_a, cy_a))
-                if in_map(tp_a, margin=0.9):
-                    lbl = (adj.get("owner") or adj.get("prop_id") or "ADJOINING TRACT")[:24]
-                    sub_lbl = (adj.get("address") or adj.get("prop_id") or "")[:22]
-                    ops.append(op_text(L_ADJOINER, (tp_a[0], tp_a[1] + 0.08),
-                                       lbl, size=4.4, color="#555555"))
+                # Pull distant adjoiner centroid smoothly into the exterior margin of the map
+                # while keeping it strictly outside the subject parcel and away from M1..M6
+                tp_a = (
+                    max(MAP_X0 + 1.35, min(MAP_X0 + MAP_W - 1.35, tp_a[0])),
+                    max(MAP_Y0 + 1.10, min(MAP_Y0 + MAP_H - 0.95, tp_a[1])),
+                )
+                # Ensure it is not inside subject tract and not colliding with any monument or prior adjoiner label
+                ft_chk = (x0 + (tp_a[0] - ox) * scale, y0 + (tp_a[1] - oy) * scale)
+                too_close_mon = any(math.hypot(tp_a[0] - mp[0], tp_a[1] - mp[1]) < 0.85 for mp in mon_pts)
+                too_close_adj = any(math.hypot(tp_a[0] - ap[0], tp_a[1] - ap[1]) < 1.15 for ap in placed_adj_pts)
+                if not _point_in_poly(ft_chk, ring) and not too_close_mon and not too_close_adj:
+                    lbl = (adj.get("owner") or adj.get("prop_id") or "ADJOINING TRACT")[:26]
+                    sub_lbl = (adj.get("address") or adj.get("prop_id") or "")[:24]
+                    ops.append(op_text(L_ADJOINER, (tp_a[0], tp_a[1] + 0.11),
+                                       lbl, size=5.8, color="#4a463f", bold=True))
                     if sub_lbl:
-                        ops.append(op_text(L_ADJOINER, (tp_a[0], tp_a[1] - 0.08),
-                                           sub_lbl, size=4.0, color="#666666"))
+                        ops.append(op_text(L_ADJOINER, (tp_a[0], tp_a[1] - 0.10),
+                                           f"({sub_lbl})", size=5.2, color="#5a564e"))
+                    placed_adj_pts.append(tp_a)
                     labeled_adj += 1
 
         # ── adjacent street centerlines & ROW widths (item 15) ───
@@ -314,79 +382,145 @@ def build_sheet(ctx: PlatContext) -> list[dict]:
         for st in ctx.streets[:10]:
             sname = (st.get("name") or "").strip()
             row_w = st.get("row_width_ft") or 60
+            half_rw_in = (float(row_w) / 2.0) / scale
             for path in st.get("paths", []):
-                for seg in clip_polyline_to_map(path, margin=0.20):
-                    ops.append(op_line(L_STREET, seg, lw=0.65, color="#3a3a3a",
-                                       ls=(0, (6, 2, 1, 2))))
-                    if sname and sname not in labeled_streets and len(seg) >= 2:
+                # Dense interpolation so short or long street segments clip cleanly inside map
+                dense_path: list[tuple[float, float]] = []
+                for k in range(len(path) - 1):
+                    ax_p, ay_p = path[k][0], path[k][1]
+                    bx_p, by_p = path[k + 1][0], path[k + 1][1]
+                    steps = max(2, int(math.hypot(bx_p - ax_p, by_p - ay_p) / 10.0))
+                    for s_i in range(steps):
+                        t_f = s_i / float(steps)
+                        dense_path.append((ax_p + t_f * (bx_p - ax_p), ay_p + t_f * (by_p - ay_p)))
+                if path:
+                    dense_path.append((path[-1][0], path[-1][1]))
+                for seg in clip_polyline_to_map(dense_path, margin=0.20):
+                    ops.append(op_line(L_STREET, seg, lw=0.85, color="#2b2823",
+                                       ls=(0, (8, 2, 1.5, 2))))
+                    if len(seg) >= 2:
                         p_a, p_b = seg[0], seg[-1]
+                        dx_s, dy_s = p_b[0] - p_a[0], p_b[1] - p_a[1]
+                        ln_s = math.hypot(dx_s, dy_s) or 1.0
+                        nx_s, ny_s = -dy_s / ln_s, dx_s / ln_s
+                        # Draw dashed Right-of-Way lines on both sides of centerline
+                        for side in (-1.0, 1.0):
+                            rw_seg = [(p[0] + side * nx_s * half_rw_in,
+                                       p[1] + side * ny_s * half_rw_in) for p in seg
+                                      if in_map((p[0] + side * nx_s * half_rw_in,
+                                                 p[1] + side * ny_s * half_rw_in), margin=0.18)]
+                            if len(rw_seg) >= 2:
+                                ops.append(op_line(L_STREET, rw_seg, lw=0.55, color="#4a463f",
+                                                   ls=(0, (6, 3))))
                         mx_s = (p_a[0] + p_b[0]) / 2.0
                         my_s = (p_a[1] + p_b[1]) / 2.0
-                        if in_map((mx_s, my_s), margin=0.8):
-                            rot_s = math.degrees(math.atan2(p_b[1] - p_a[1], p_b[0] - p_a[0]))
+                        if sname and sname not in labeled_streets and in_map((mx_s, my_s), margin=0.6):
+                            rot_s = math.degrees(math.atan2(dy_s, dx_s))
                             if rot_s > 90 or rot_s < -90:
                                 rot_s += 180
                             ops.append(op_text(
-                                L_STREET, (mx_s, my_s + 0.14),
-                                f"{sname} ({row_w}' R/W)",
-                                size=5.4, rot=rot_s, color="#222222", bold=True
+                                L_STREET, (mx_s + nx_s * 0.18, my_s + ny_s * 0.18),
+                                f"C/L  {sname}   ({row_w}' PUBLIC RIGHT-OF-WAY)",
+                                size=7.2, rot=rot_s, color="#1f1c18", bold=True
                             ))
                             labeled_streets.add(sname)
 
-        # ── building footprints on tract (Secure/Parcels/11) ────
+        # ── building footprints (subject hatched, adjoining dashed ghost) ────
         for bldg in ctx.buildings[:10]:
             bring = bldg.get("ring") or []
             if not bring:
                 continue
+            b_cent_ft = bldg.get("centroid") or g.centroid(bring)
+            on_subject = _point_in_poly(b_cent_ft, ring)
             tbpts = [T(p) for p in bring]
             if all(in_map(p, margin=0.15) for p in tbpts):
-                ops.append(op_line(L_BUILDING, tbpts, lw=0.9, color="#1f4e78"))
-                bc = T(bldg.get("centroid") or g.centroid(bring))
-                bname = (bldg.get("name") or "BLDG")[:22]
+                bc = T(b_cent_ft)
+                bname = (bldg.get("name") or "BUILDING")[:24]
                 gelev = bldg.get("ground_elev_ft")
                 bht = bldg.get("height_ft")
-                ops.append(op_text(L_BUILDING, (bc[0], bc[1] + 0.08),
-                                   bname, size=4.6, color="#1f4e78", bold=True))
-                if gelev:
-                    sub_b = f"FF/Grnd {gelev:.1f}'" + (f" | Ht {bht:.1f}'" if bht else "")
-                    ops.append(op_text(L_BUILDING, (bc[0], bc[1] - 0.09),
-                                       sub_b, size=4.1, color="#1f4e78"))
+                if on_subject:
+                    # Hand-drafted 45-deg crosshatch inside subject building
+                    for hseg in _hatch_polygon(tbpts, spacing=0.09, angle_deg=45.0):
+                        ops.append(op_line(L_BUILDING, hseg, lw=0.35, color="#3a4f63"))
+                    ops.append(op_line(L_BUILDING, tbpts, lw=1.25, color="#162d42"))
+                    ops.append(op_text(L_BUILDING, (bc[0], bc[1] + 0.11),
+                                       bname, size=6.2, color="#102233", bold=True))
+                    if gelev:
+                        sub_b = f"FF/Grnd {gelev:.1f}'" + (f" | Ht {bht:.1f}'" if bht else "")
+                        ops.append(op_text(L_BUILDING, (bc[0], bc[1] - 0.11),
+                                           sub_b, size=5.4, color="#162d42", bold=True))
+                else:
+                    # Adjoining building: light dashed reference outline
+                    ops.append(op_line(L_ADJOINER, tbpts, lw=0.55, color="#6e6a61",
+                                       ls=(0, (3, 2))))
+                    ops.append(op_text(L_ADJOINER, (bc[0], bc[1] + 0.08),
+                                       f"{bname} (ADJ.)", size=5.0, color="#5e5a52"))
 
         tpts = [T(p) for p in ring]
         # exterior boundary: DARK HEAVY CONTINUOUS line (item 12), one ring (item 9)
-        ops.append(op_line(L_BOUNDARY, tpts, lw=2.4, color="#000000"))
+        ops.append(op_line(L_BOUNDARY, tpts, lw=2.8, color="#141210"))
         for r in ctx.interior_rings:
-            ops.append(op_line(L_LOTLINE, [T(p) for p in r], lw=0.7, ls=(0, (5, 3))))
+            ops.append(op_line(L_LOTLINE, [T(p) for p in r], lw=0.75, ls=(0, (5, 3))))
+
+        # ── interior hand-lettered Tract Stamp ───────────────────
+        # Place in the clear upper-west interior of the tract away from buildings
+        tc_in = T((t_cx, t_cy))
+        stamp_xy = (tc_in[0] - draw_w * 0.14, tc_in[1] + draw_h * 0.22)
+        if not _point_in_poly((x0 + (stamp_xy[0] - ox) * scale, y0 + (stamp_xy[1] - oy) * scale), ring):
+            stamp_xy = tc_in
+        ops.append(op_text(L_BOUNDARY, (stamp_xy[0], stamp_xy[1] + 0.28),
+                           "SUBJECT TRACT", size=8.2, color="#141210", bold=True))
+        ops.append(op_text(L_BOUNDARY, (stamp_xy[0], stamp_xy[1] + 0.02),
+                           f"{ctx.acreage_text.upper()}  ({ctx.acreage_sqft:,.0f} SQ. FT.)",
+                           size=7.0, color="#141210", bold=True))
+        if ctx.owner_name:
+            ops.append(op_text(L_BOUNDARY, (stamp_xy[0], stamp_xy[1] - 0.22),
+                               f"OWNER: {ctx.owner_name[:28]}", size=6.0, color="#2b2823"))
 
         # ── bearings + distances on each course (item 14) ────────
+        # Compute outward normal relative to parcel centroid so bearing & distance
+        # are ALWAYS stacked perpendicular to the course and never collide on vertical lines.
         for c in ctx.courses:
             p1, p2 = T((c.x1, c.y1)), T((c.x2, c.y2))
             mx, my = (p1[0] + p2[0]) / 2.0, (p1[1] + p2[1]) / 2.0
             vx, vy = p2[0] - p1[0], p2[1] - p1[1]
             ln = math.hypot(vx, vy) or 1.0
             nx, ny = -vy / ln, vx / ln
+            # Ensure (nx, ny) points outward from the tract centroid
+            if (mx - tc_in[0]) * nx + (my - tc_in[1]) * ny < 0:
+                nx, ny = -nx, -ny
             rot = math.degrees(math.atan2(vy, vx))
             if rot > 90 or rot < -90:
                 rot += 180
-            off = 0.32
-            ops.append(op_text(L_BEARING, (mx + nx * off, my + ny * off + 0.11),
-                               c.bearing, size=7.0, rot=rot))
-            ops.append(op_text(L_BEARING, (mx + nx * off, my + ny * off - 0.11),
-                               g.fmt_distance(c.distance), size=7.0, rot=rot))
+            # Keep text right-side-up: unit perpendicular pointing "up" relative to text baseline
+            rad_r = math.radians(rot)
+            up_x, up_y = -math.sin(rad_r), math.cos(rad_r)
+            base_off = 0.44
+            bx, by = mx + nx * base_off, my + ny * base_off
+            sep = 0.14
+            ops.append(op_text(L_BEARING, (bx + up_x * sep, by + up_y * sep),
+                               c.bearing, size=7.6, rot=rot, color="#141210", bold=True))
+            ops.append(op_text(L_BEARING, (bx - up_x * sep, by - up_y * sep),
+                               g.fmt_distance(c.distance), size=7.4, rot=rot, color="#141210",
+                               bold=True))
 
         # ── point of beginning (item 8: shown on the drawing) ────
         px, py = T(ctx.pob)
         nearest = min(tpts, key=lambda p: math.hypot(p[0] - px, p[1] - py))
-        ops.append(op_circle(L_POB, nearest, 0.16, lw=1.2))
-        ops.append(op_text(L_POB, (nearest[0] - 0.26, nearest[1] + 0.28), "P.O.B.",
-                           size=7.5, ha="right", bold=True))
+        ops.append(op_circle(L_POB, nearest, 0.17, lw=1.35, color="#141210"))
+        ops.append(op_text(L_POB, (nearest[0] - 0.30, nearest[1] - 0.34), "P.O.B.",
+                           size=8.2, ha="right", color="#141210", bold=True))
 
         # ── monuments at EVERY exterior corner (item 17) ─────────
         corners_only = tpts[:-1] if len(tpts) > 1 else tpts
         for i, p in enumerate(corners_only):
-            ops.append(op_circle(L_MONUMENT, p, 0.085, lw=0.9))
-            ops.append(op_text(L_MONUMENT, (p[0] + 0.15, p[1] - 0.22), f"M{i+1}",
-                               size=5.4, ha="left"))
+            ops.append(op_circle(L_MONUMENT, p, 0.095, lw=1.1, color="#141210"))
+            ops.append(op_circle(L_MONUMENT, p, 0.035, lw=1.0, color="#141210"))
+            dx_m = 0.22 if p[0] >= tc_in[0] else -0.22
+            dy_m = 0.22 if p[1] >= tc_in[1] else -0.22
+            ops.append(op_text(L_MONUMENT, (p[0] + dx_m, p[1] + dy_m), f"M{i+1}",
+                               size=6.8, ha="left" if dx_m > 0 else "right",
+                               color="#141210", bold=True))
 
         # ── section corners plotted (layer 237) ──────────────────
         for sc in ctx.section_corners:
@@ -520,39 +654,52 @@ def _seal_placeholder(cx, cy):
 # ── sub-artists ────────────────────────────────────────────────────
 
 def _north_arrow(cx, cy, size=2.0):
-    ops = []
-    h = size
-    w = size * 0.36
-    # stylised compass: filled-ish triangle split black/white + circle
-    ops.append(op_circle(L_NORTH, (cx, cy), h * 0.62, lw=0.8))
-    ops.append(op_line(L_NORTH, [[cx, cy + h], [cx - w, cy - h * 0.45],
-                                 [cx, cy - h * 0.1], [cx + w, cy - h * 0.45],
-                                 [cx, cy + h]], lw=1.0))
-    ops.append(op_line(L_NORTH, [[cx, cy + h], [cx, cy - h * 0.1]], lw=0.7))
-    ops.append(op_text(L_NORTH, (cx, cy + h + 0.22), "N", size=10, bold=True))
+    s = size * 0.48
+    ops = [
+        op_line(L_NORTH, [[cx, cy - s * 1.15], [cx, cy + s * 1.15]], lw=1.4),
+        op_line(L_NORTH, [[cx - s * 0.48, cy - s * 0.15], [cx + s * 0.48, cy - s * 0.15]], lw=1.0),
+        op_circle(L_NORTH, (cx, cy - s * 0.15), s * 0.38, lw=1.0),
+        op_circle(L_NORTH, (cx, cy - s * 0.15), s * 0.09, lw=0.9),
+        op_line(L_NORTH, [[cx, cy + s * 1.15], [cx - s * 0.24, cy + s * 0.42],
+                          [cx, cy + s * 0.56], [cx, cy + s * 1.15]], lw=1.2),
+        op_line(L_NORTH, [[cx, cy + s * 1.15], [cx + s * 0.24, cy + s * 0.42],
+                          [cx, cy + s * 0.56], [cx, cy + s * 1.15]], lw=1.2),
+        op_line(L_NORTH, [[cx + s * 0.05, cy + s * 0.98], [cx + s * 0.05, cy + s * 0.52]], lw=0.7),
+        op_line(L_NORTH, [[cx + s * 0.10, cy + s * 0.85], [cx + s * 0.10, cy + s * 0.48]], lw=0.7),
+        op_line(L_NORTH, [[cx + s * 0.15, cy + s * 0.70], [cx + s * 0.15, cy + s * 0.45]], lw=0.7),
+        op_line(L_NORTH, [[cx - s * 0.16, cy - s * 1.05], [cx, cy - s * 0.85],
+                          [cx + s * 0.16, cy - s * 1.05]], lw=0.9),
+        op_line(L_NORTH, [[cx - s * 0.16, cy - s * 1.18], [cx, cy - s * 0.98],
+                          [cx + s * 0.16, cy - s * 1.18]], lw=0.9),
+        op_text(L_NORTH, (cx, cy + s * 1.38), "N", size=11, bold=True),
+        op_text(L_NORTH, (cx, cy - s * 1.42), "GRID NORTH", size=5.8, bold=True),
+    ]
     return ops
 
 
 def _graphic_scale(x, y, scale_ft_per_in, width_in=2.0, divisions=4):
-    """Alternating black/white bar; each division = width_in*scale/divisions ft."""
+    """True 1:1 engineering graphic scale bar where 1.0 inch = scale_ft_per_in feet."""
     ops = []
-    div_ft = (width_in * scale_ft_per_in) / divisions
-    h = 0.14
-    for i in range(divisions):
-        xa = x + i * (width_in / divisions)
-        xb = xa + width_in / divisions
-        if i % 2 == 0:
-            ops.append(op_line(L_SCALEBAR, [[xa, y], [xb, y], [xb, y + h], [xa, y + h], [xa, y]],
-                               lw=0.6))
-            # hatch the filled division
-            for k in range(1, 8):
-                yy = y + h * k / 8.0
-                ops.append(op_line(L_SCALEBAR, [[xa, yy], [xb, yy]], lw=0.25))
-        else:
-            ops.append(op_rect(L_SCALEBAR, xa, y, xb - xa, h, lw=0.6))
-        ops.append(op_text(L_SCALEBAR, (xa, y - 0.16), f"{int(i*div_ft)}", size=5.5))
-    ops.append(op_text(L_SCALEBAR, (x + width_in, y - 0.16), f"{int(width_in*scale_ft_per_in)}",
-                       size=5.5))
+    s = int(round(scale_ft_per_in))
+    h = 0.16
+    # Use 2.0 inches total on left rail (0", 0.5", 1.0", 2.0") so each inch = 1*scale ft!
+    total_w = 2.0
+    ops.append(op_rect(L_SCALEBAR, x, y, total_w, h, lw=1.0))
+    ops.append(op_line(L_SCALEBAR, [[x, y + h / 2.0], [x + total_w, y + h / 2.0]], lw=0.6))
+    stops = [(0.0, "0"), (0.5, f"{int(round(s * 0.5))}"), (1.0, f"{s}"), (2.0, f"{s * 2}")]
+    for dx_in, lbl in stops:
+        xx = x + dx_in
+        ops.append(op_line(L_SCALEBAR, [[xx, y - 0.04], [xx, y + h + 0.05]], lw=0.85))
+        ops.append(op_text(L_SCALEBAR, (xx, y - 0.18), lbl, size=6.2, bold=True))
+    segments = [(0.0, 0.5, True), (0.5, 1.0, False), (1.0, 2.0, True)]
+    for x_a, x_b, top_half in segments:
+        yb0 = y + (h / 2.0 if top_half else 0.0)
+        yb1 = y + (h if top_half else h / 2.0)
+        for ry in [yb0 + 0.02, yb0 + 0.04, yb0 + 0.06]:
+            if ry < yb1:
+                ops.append(op_line(L_SCALEBAR, [[x + x_a, ry], [x + x_b, ry]], lw=0.65))
+    ops.append(op_text(L_SCALEBAR, (x + total_w / 2.0, y - 0.36),
+                       f"FEET  (1\" = {s}')", size=5.8, bold=True))
     return ops
 
 
@@ -928,39 +1075,136 @@ def _scale_of(ctx: PlatContext) -> float:
 # ── renderers ──────────────────────────────────────────────────────
 
 def render_pdf(ops: list[dict], path: str, title: str = "Final Plat"):
-    """Render primitives to a 30x36 in PDF via matplotlib."""
+    """
+    Render primitives to a 30x36 in PDF via matplotlib with a classic
+    hand-drafted ink-on-vellum surveyor aesthetic (aged cream vellum sheet,
+    faint non-photo-blue Ames lettering guide lines, draftsman corner cross-tick
+    overshoots, technical-pen micro-waver, and architectural slant lettering).
+    """
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    from matplotlib.patches import Circle
+    from matplotlib.patches import Circle, Rectangle
+    import matplotlib.patheffects as pe
 
-    fig = plt.figure(figsize=(SHEET_W, SHEET_H), dpi=100)
-    ax = fig.add_axes([0, 0, 1, 1])
+    fig = plt.figure(figsize=(SHEET_W, SHEET_H), dpi=100, facecolor="#f4eedb")
+    ax = fig.add_axes([0, 0, 1, 1], facecolor="#f4eedb")
     ax.set_xlim(0, SHEET_W)
     ax.set_ylim(0, SHEET_H)
     ax.set_aspect("equal")
     ax.axis("off")
 
+    # Warm aged vellum background + subtle edge border warmth
+    ax.add_patch(Rectangle((0, 0), SHEET_W, SHEET_H, facecolor="#f4eedb", edgecolor="none", zorder=0))
+    ax.add_patch(Rectangle((0.35, 0.35), SHEET_W - 0.70, SHEET_H - 0.70,
+                           facecolor="#f7f2e4", edgecolor="#e3d8be", lw=1.2, zorder=0.1))
+
+    # Deterministic hand-drafted technical-pen micro-waver + corner overshoot
+    def _hand_pts(pts: list, layer: str, closed: bool = False):
+        if len(pts) < 2:
+            return [p[0] for p in pts], [p[1] for p in pts]
+        is_box = (len(pts) == 5 and abs(pts[0][0] - pts[-1][0]) < 1e-4
+                  and abs(pts[0][1] - pts[-1][1]) < 1e-4)
+        out_x: list[float] = []
+        out_y: list[float] = []
+        amp = 0.009 if layer not in (L_BOUNDARY,) else 0.006
+        for i in range(len(pts) - 1):
+            x1, y1 = float(pts[i][0]), float(pts[i][1])
+            x2, y2 = float(pts[i + 1][0]), float(pts[i + 1][1])
+            dx, dy = x2 - x1, y2 - y1
+            ln = math.hypot(dx, dy)
+            if ln < 1e-6:
+                continue
+            ux, uy = dx / ln, dy / ln
+            nx, ny = -uy, ux
+            # Subtle draftsman corner cross-tick overshoot on ruled border/panel segments
+            ov = 0.055 if (is_box and ln > 0.6 and layer in (L_BORDER, L_TITLE, L_NOTES, L_CERT, L_SIGN, L_LEGEND, L_VICINITY)) else 0.0
+            sx1, sy1 = x1 - ux * ov, y1 - uy * ov
+            sx2, sy2 = x2 + ux * ov, y2 + uy * ov
+            steps = max(2, min(40, int(ln / 0.35) + 2))
+            for k in range(steps + 1):
+                t = k / float(steps)
+                px = sx1 + t * (sx2 - sx1)
+                py = sy1 + t * (sy2 - sy1)
+                # Envelope fades to zero at endpoints so corners still meet cleanly
+                env = math.sin(math.pi * t)
+                seed = (px * 13.7 + py * 29.3 + i * 7.1)
+                wob = amp * env * (0.65 * math.sin(seed) + 0.35 * math.cos(seed * 2.3))
+                out_x.append(px + nx * wob)
+                out_y.append(py + ny * wob)
+        return out_x, out_y
+
     for o in ops:
+        layer = o.get("layer", "")
         if o["op"] == "line":
-            xs = [p[0] for p in o["pts"]]
-            ys = [p[1] for p in o["pts"]]
+            xs, ys = _hand_pts(o["pts"], layer, closed=bool(o.get("closed")))
             ls = o.get("ls", "-")
-            ax.plot(xs, ys, lw=o.get("lw", 0.5), color=o.get("color", "#000000"),
-                    linestyle=("--" if isinstance(ls, tuple) else ls),
-                    solid_capstyle="round", dash_capstyle="round")
+            col = o.get("color", "#1a1714")
+            if col in ("#000000", "black"):
+                col = "#181512"
+            lw = o.get("lw", 0.5) * 1.12
+            line_art, = ax.plot(
+                xs, ys, lw=lw, color=col,
+                linestyle=("--" if isinstance(ls, tuple) else ls),
+                solid_capstyle="round", dash_capstyle="round", zorder=2
+            )
+            if lw >= 1.2:
+                line_art.set_path_effects([
+                    pe.SimpleLineShadow(offset=(0.35, -0.35), shadow_color="#2b251e", alpha=0.18, rho=0.9),
+                    pe.Normal()
+                ])
         elif o["op"] == "circle":
-            ax.add_patch(Circle(o["c"], o["r"], fill=False,
-                                lw=o.get("lw", 0.5), color=o.get("color", "#000000"),
-                                linestyle=("--" if isinstance(o.get("ls"), tuple) else (o.get("ls") or "-"))))
+            col = o.get("color", "#181512")
+            if col in ("#000000", "black"):
+                col = "#181512"
+            c_patch = Circle(
+                o["c"], o["r"], fill=False,
+                lw=o.get("lw", 0.5) * 1.15, color=col,
+                linestyle=("--" if isinstance(o.get("ls"), tuple) else (o.get("ls") or "-")),
+                zorder=3
+            )
+            ax.add_patch(c_patch)
         elif o["op"] == "text":
-            ax.text(o["xy"][0], o["xy"][1], o["s"],
-                    fontsize=o.get("size", 8), ha=o.get("ha", "center"),
-                    va=o.get("va", "center"), rotation=o.get("rot", 0),
-                    color=o.get("color", "#000000"),
-                    family="monospace",
-                    fontweight="bold" if o.get("bold") else "normal")
-    fig.savefig(path, format="pdf")
+            raw_sz = float(o.get("size", 8))
+            # Scale up tiny panel text so it reads like real L80/L100 Leroy/hand lettering on a 30x36 sheet
+            if raw_sz <= 5.2:
+                sz = raw_sz * 1.28
+            elif raw_sz <= 7.0:
+                sz = raw_sz * 1.20
+            else:
+                sz = raw_sz * 1.12
+            col = o.get("color", "#181512")
+            if col in ("#000000", "black"):
+                col = "#1a1714"
+            rot = o.get("rot", 0)
+            tx, ty = o["xy"][0], o["xy"][1]
+            # Faint non-photo-blue Ames lettering guide lines under horizontal notes/certificates
+            if rot == 0 and raw_sz <= 5.5 and layer in (L_NOTES, L_CERT, L_SIGN) and o.get("ha") == "left":
+                guide_h = (sz / 72.0) * 0.72
+                guide_w = min(2.4, max(0.8, len(o["s"]) * (sz / 72.0) * 0.56))
+                ax.plot([tx - 0.02, tx + guide_w], [ty - guide_h * 0.48, ty - guide_h * 0.48],
+                        lw=0.22, color="#b3cfdd", alpha=0.60, zorder=1)
+            txt = ax.text(
+                tx, ty, o["s"],
+                fontsize=sz, ha=o.get("ha", "center"),
+                va=o.get("va", "center"), rotation=rot,
+                color=col,
+                family="monospace",
+                fontstyle="italic" if layer not in (L_TITLE,) else "normal",
+                fontweight="bold" if o.get("bold") else "normal",
+                zorder=4
+            )
+            if layer in (L_BEARING, L_BUILDING, L_CONTOUR, L_ADJOINER, L_STREET, L_MONUMENT, L_POB, L_BOUNDARY):
+                txt.set_path_effects([
+                    pe.withStroke(linewidth=3.2, foreground="#f7f2e4", alpha=0.92),
+                    pe.Normal()
+                ])
+            else:
+                txt.set_path_effects([
+                    pe.withStroke(linewidth=0.30 if o.get("bold") else 0.15, foreground=col, alpha=0.30),
+                    pe.Normal()
+                ])
+    fig.savefig(path, format="pdf", facecolor=fig.get_facecolor(), edgecolor="none")
     plt.close(fig)
     return path
 
