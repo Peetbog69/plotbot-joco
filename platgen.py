@@ -359,8 +359,8 @@ def build_sheet(ctx: PlatContext) -> list[dict]:
                 # Pull distant adjoiner centroid smoothly into the exterior margin of the map
                 # while keeping it strictly outside the subject parcel and away from M1..M6
                 tp_a = (
-                    max(map_x + 1.35, min(map_x + map_w - 1.35, tp_a[0])),
-                    max(map_y + 1.10, min(map_y + map_h - 0.95, tp_a[1])),
+                    max(MAP_X + 1.35, min(MAP_X + MAP_W - 1.35, tp_a[0])),
+                    max(MAP_Y + 1.10, min(MAP_Y + MAP_H - 0.95, tp_a[1])),
                 )
                 # Ensure it is not inside subject tract and not colliding with any monument or prior adjoiner label
                 ft_chk = (x0 + (tp_a[0] - ox) * scale, y0 + (tp_a[1] - oy) * scale)
