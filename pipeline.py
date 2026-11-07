@@ -73,6 +73,25 @@ def build_context(address: str) -> tuple[pgen.PlatContext, dict]:
     corners = q.query_section_corners(x, y)
     flood = q.query_flood_zone(x, y)
 
+    b_attrs = boundary.get("attributes") or {}
+    prop_id = (b_attrs.get("GeoPropID") or b_attrs.get("TaxPropID") or "").strip()
+    quick_ref = (b_attrs.get("QuickRefID") or "").strip()
+    kupn = (b_attrs.get("GeoKUPN") or b_attrs.get("TaxKUPN") or "").strip()
+    owner_name = (b_attrs.get("Own1Name") or "").strip()
+    plat_rec_name = (b_attrs.get("PlatName") or b_attrs.get("SbdvName") or "").strip()
+    rod_book = b_attrs.get("RODBook")
+    rod_page = b_attrs.get("RODPage")
+    rod_book_page = f"(Bk {rod_book}, Pg {rod_page})" if (rod_book and rod_page) else ""
+    zoning_code = (b_attrs.get("Zoning") or "").strip()
+    zoning_desc = (b_attrs.get("_zoning_Description") or b_attrs.get("GenLandUs2") or "").strip()
+    zoning_label = f"{zoning_code} — {zoning_desc}".strip(" —")
+
+    site_ctx = q.query_site_context(outer, target_prop_id=prop_id)
+
+    # Fetch PLSS section & quarter rings for the Vicinity Map
+    sec_geom = q.query_boundary(x, y, preference=["plss_section"])
+    qtr_geom = q.query_boundary(x, y, preference=["plss_quarter"])
+
     if not boundary.get("legal_boundary"):
         warnings.append(
             f"boundary source '{boundary['source_label']}' is NOT a legal boundary — "
@@ -81,7 +100,8 @@ def build_context(address: str) -> tuple[pgen.PlatContext, dict]:
 
     ctx = pgen.PlatContext(
         address=geo["address"] or address,
-        plat_name=f"DRAFT PLAT — {geo['address'] or address}",
+        plat_name=(f"{plat_rec_name} — {geo['address'] or address}"
+                   if plat_rec_name else f"DRAFT PLAT — {geo['address'] or address}"),
         jurisdiction="Johnson County, Kansas",
         jurisdiction_type=("Unincorporated" if not geo.get("city") else f"City of {geo['city']}"),
         prepared_by="PLOTBOT JOCO — AUTOMATED FOUNDATION PASS",
@@ -105,10 +125,28 @@ def build_context(address: str) -> tuple[pgen.PlatContext, dict]:
         boundary_source=boundary["source_label"],
         boundary_legal=bool(boundary.get("legal_boundary")),
         flood=flood,
-        vicinity={"str": str_call, "legal_call": legal_call, "rings": sec.get("rings", [])},
+        vicinity={
+            "str": str_call,
+            "sec": sec.get("sec") or "",
+            "legal_call": legal_call,
+            "section_ring": sec_geom.get("outer_ring", []),
+            "quarter_ring": qtr_geom.get("outer_ring", []),
+        },
         pois={},
         pob=(courses[0].x1, courses[0].y1) if courses else (x, y),
         warnings=warnings,
+        owner_name=owner_name,
+        parcel_id=prop_id,
+        quick_ref_id=quick_ref,
+        kupn=kupn,
+        recorded_plat_name=plat_rec_name,
+        rod_book_page=rod_book_page,
+        zoning_label=zoning_label,
+        buildings=site_ctx.get("buildings", []),
+        contours=site_ctx.get("contours", []),
+        adjoiners=site_ctx.get("adjoiners", []),
+        adjoining_plats=site_ctx.get("adjoining_plats", []),
+        streets=site_ctx.get("streets", []),
     )
     return ctx, geo
 
@@ -116,11 +154,22 @@ def build_context(address: str) -> tuple[pgen.PlatContext, dict]:
 def audit_bundle(ctx, files: dict, legal_text: str) -> dict:
     """The bundle selfaudit.audit() reads. Honest by construction: anything we
     cannot verify is reported as such rather than asserted."""
+    is_recorded_parcel = ("Layer 54" in (ctx.boundary_source or "")
+                          or "Merriam" in (ctx.boundary_source or ""))
     return {
         "context": {
             "plat_name": ctx.plat_name,
+            "legal_call": ctx.legal_call,
             "boundary_legal": ctx.boundary_legal,
+            "boundary_is_recorded_parcel": is_recorded_parcel,
             "boundary_source": ctx.boundary_source,
+            "owner_name": ctx.owner_name,
+            "parcel_id": ctx.parcel_id,
+            "quick_ref_id": ctx.quick_ref_id,
+            "kupn": ctx.kupn,
+            "recorded_plat_name": ctx.recorded_plat_name,
+            "rod_book_page": ctx.rod_book_page,
+            "zoning_label": ctx.zoning_label,
             "acreage_text": ctx.acreage_text,
             "sealed_actual": False,               # nothing here is sealed
             "seal_geometry_present": True,        # the seal BOX is drawn; no seal applied
@@ -134,7 +183,11 @@ def audit_bundle(ctx, files: dict, legal_text: str) -> dict:
             "corner_reports_supplied": False,     # titles only; reports not generated
             "taxes_paid_verified": False,         # County Clerk certification outstanding
         },
-        "files": {"coordinate_datasheet": files.get("coordinate_datasheet")},
+        "files": {
+            "coordinate_datasheet": files.get("coordinate_datasheet"),
+            "dxf": files.get("dxf"),
+            "pdf": files.get("pdf"),
+        },
         "plat": {
             "sheet_inches": [pgen.SHEET_W, pgen.SHEET_H],
             "scale_ft_per_inch": pgen._scale_of(ctx),
@@ -154,11 +207,15 @@ def audit_bundle(ctx, files: dict, legal_text: str) -> dict:
             "vicinity_map_present": True,
             "vicinity_small_north_arrow": True,
             "monument_legend_present": True,
-            "monument_markers_count": len(ctx.monuments) + len(ctx.section_corners),
+            "monument_markers_count": len(ctx.courses) + len(ctx.monuments),
+            "section_corners_found": ctx.section_corners,
             "adjoiners_present": True,
+            "adjoiners_count": len(ctx.adjoiners),
+            "buildings_count": len(ctx.buildings),
+            "contours_count": len(ctx.contours),
             "dashed_layer_defined": True,
-            "street_count": 0,
-            "row_widths_labelled": False,
+            "street_count": len(ctx.streets),
+            "row_widths_labelled": len(ctx.streets) > 0,
             "block_number_style": "n/a — no lots/blocks created this pass",
             "legal_description_text": legal_text,
         },

@@ -70,6 +70,10 @@ L_NORTH = "NORTH-ARROW"
 L_SCALEBAR = "GRAPHIC-SCALE"
 L_POB = "POINT-OF-BEGINNING"
 L_GRID = "COORD-GRID"
+L_BUILDING = "BUILDINGS"
+L_CONTOUR = "CONTOURS"
+L_ADJOINER = "ADJOINERS"
+L_STREET = "STREETS"
 
 
 # ── primitive ops ──────────────────────────────────────────────────
@@ -146,6 +150,18 @@ class PlatContext:
     notes_extra: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
     coord_datasheet_name: str = ""
+    owner_name: str = ""
+    parcel_id: str = ""
+    quick_ref_id: str = ""
+    kupn: str = ""
+    recorded_plat_name: str = ""
+    rod_book_page: str = ""
+    zoning_label: str = ""
+    buildings: list = field(default_factory=list)
+    contours: list = field(default_factory=list)
+    adjoiners: list = field(default_factory=list)
+    adjoining_plats: list = field(default_factory=list)
+    streets: list = field(default_factory=list)
 
     @property
     def acreage_text(self) -> str:
@@ -235,6 +251,107 @@ def build_sheet(ctx: PlatContext) -> list[dict]:
         def T(p):
             return (ox + (p[0] - x0) / scale, oy + (p[1] - y0) / scale)
 
+        def in_map(pt, margin: float = 0.25) -> bool:
+            return (MAP_X + margin <= pt[0] <= MAP_X + MAP_W - margin
+                    and MAP_Y + margin <= pt[1] <= MAP_Y + MAP_H - margin)
+
+        def clip_polyline_to_map(pts, margin: float = 0.15) -> list[list[tuple[float, float]]]:
+            """Keep contiguous sub-segments whose mapped points fall inside the map window."""
+            segs: list[list[tuple[float, float]]] = []
+            cur: list[tuple[float, float]] = []
+            for p in pts:
+                tp = T(p)
+                if in_map(tp, margin=margin):
+                    cur.append(tp)
+                else:
+                    if len(cur) >= 2:
+                        segs.append(cur)
+                    cur = []
+            if len(cur) >= 2:
+                segs.append(cur)
+            return segs
+
+        # ── 2-ft LiDAR contours (item 21, Secure/Plani/60) ──────
+        labeled_elevs: set = set()
+        for cnt in ctx.contours[:45]:
+            elev = cnt.get("elev")
+            is_index = (elev is not None and int(round(float(elev))) % 10 == 0)
+            lw_c = 0.55 if is_index else 0.30
+            col_c = "#8b6914" if is_index else "#b59b6d"
+            for path in cnt.get("paths", []):
+                for seg in clip_polyline_to_map(path, margin=0.20):
+                    ops.append(op_line(L_CONTOUR, seg, lw=lw_c, color=col_c,
+                                       ls="-" if is_index else (0, (3, 2))))
+                    if elev is not None and elev not in labeled_elevs and len(seg) >= 3:
+                        mid = seg[len(seg) // 2]
+                        if in_map(mid, margin=0.8):
+                            ops.append(op_text(L_CONTOUR, mid, f"{int(round(float(elev)))}'",
+                                               size=4.4, color="#7a5908"))
+                            labeled_elevs.add(elev)
+
+        # ── adjoining parcels / subdivisions (item 16, light dashed) ─
+        labeled_adj: int = 0
+        for adj in ctx.adjoiners[:20]:
+            aring = adj.get("ring") or []
+            for seg in clip_polyline_to_map(aring, margin=0.15):
+                ops.append(op_line(L_ADJOINER, seg, lw=0.45, color="#757575",
+                                   ls=(0, (4, 3))))
+            if labeled_adj < 8 and aring:
+                cx_a, cy_a = adj.get("centroid", g.centroid(aring))
+                tp_a = T((cx_a, cy_a))
+                if in_map(tp_a, margin=0.9):
+                    lbl = (adj.get("owner") or adj.get("prop_id") or "ADJOINING TRACT")[:24]
+                    sub_lbl = (adj.get("address") or adj.get("prop_id") or "")[:22]
+                    ops.append(op_text(L_ADJOINER, (tp_a[0], tp_a[1] + 0.08),
+                                       lbl, size=4.4, color="#555555"))
+                    if sub_lbl:
+                        ops.append(op_text(L_ADJOINER, (tp_a[0], tp_a[1] - 0.08),
+                                           sub_lbl, size=4.0, color="#666666"))
+                    labeled_adj += 1
+
+        # ── adjacent street centerlines & ROW widths (item 15) ───
+        labeled_streets: set = set()
+        for st in ctx.streets[:10]:
+            sname = (st.get("name") or "").strip()
+            row_w = st.get("row_width_ft") or 60
+            for path in st.get("paths", []):
+                for seg in clip_polyline_to_map(path, margin=0.20):
+                    ops.append(op_line(L_STREET, seg, lw=0.65, color="#3a3a3a",
+                                       ls=(0, (6, 2, 1, 2))))
+                    if sname and sname not in labeled_streets and len(seg) >= 2:
+                        p_a, p_b = seg[0], seg[-1]
+                        mx_s = (p_a[0] + p_b[0]) / 2.0
+                        my_s = (p_a[1] + p_b[1]) / 2.0
+                        if in_map((mx_s, my_s), margin=0.8):
+                            rot_s = math.degrees(math.atan2(p_b[1] - p_a[1], p_b[0] - p_a[0]))
+                            if rot_s > 90 or rot_s < -90:
+                                rot_s += 180
+                            ops.append(op_text(
+                                L_STREET, (mx_s, my_s + 0.14),
+                                f"{sname} ({row_w}' R/W)",
+                                size=5.4, rot=rot_s, color="#222222", bold=True
+                            ))
+                            labeled_streets.add(sname)
+
+        # ── building footprints on tract (Secure/Parcels/11) ────
+        for bldg in ctx.buildings[:10]:
+            bring = bldg.get("ring") or []
+            if not bring:
+                continue
+            tbpts = [T(p) for p in bring]
+            if all(in_map(p, margin=0.15) for p in tbpts):
+                ops.append(op_line(L_BUILDING, tbpts, lw=0.9, color="#1f4e78"))
+                bc = T(bldg.get("centroid") or g.centroid(bring))
+                bname = (bldg.get("name") or "BLDG")[:22]
+                gelev = bldg.get("ground_elev_ft")
+                bht = bldg.get("height_ft")
+                ops.append(op_text(L_BUILDING, (bc[0], bc[1] + 0.08),
+                                   bname, size=4.6, color="#1f4e78", bold=True))
+                if gelev:
+                    sub_b = f"FF/Grnd {gelev:.1f}'" + (f" | Ht {bht:.1f}'" if bht else "")
+                    ops.append(op_text(L_BUILDING, (bc[0], bc[1] - 0.09),
+                                       sub_b, size=4.1, color="#1f4e78"))
+
         tpts = [T(p) for p in ring]
         # exterior boundary: DARK HEAVY CONTINUOUS line (item 12), one ring (item 9)
         ops.append(op_line(L_BOUNDARY, tpts, lw=2.4, color="#000000"))
@@ -319,20 +436,27 @@ def build_sheet(ctx: PlatContext) -> list[dict]:
     ops.append(op_text(L_SEAL, (LEFT_X + LEFT_W / 2, 18.25), "(draft \u2014 not sealed)", size=4.4))
     ops.append(op_text(L_NOTES, (LEFT_X, 17.6), "TRACT DATA", size=6.4, ha="left", bold=True))
     _ty = 17.25
-    for k, v in [("Acreage", ctx.acreage_text),
-                 ("Courses", str(len(ctx.courses))),
-                 ("Perimeter", f"{ctx.closure.perimeter:,.1f} ft" if ctx.closure else "n/a"),
-                 ("Precision", ctx.closure.precision_text if ctx.closure else "n/a"),
-                 ("P.O.B.", f"N {ctx.pob[1]:,.1f} / E {ctx.pob[0]:,.1f}"),
-                 ("Quadrant", ctx.quarter_call or "n/a"),
-                 ("Map series", ctx.str_call or "n/a")]:
-        ops.append(op_text(L_NOTES, (LEFT_X, _ty), k, size=4.8, ha="left"))
-        ops.append(op_text(L_NOTES, (LEFT_X + 1.15, _ty), str(v)[:22], size=4.8, ha="left",
+    tract_rows = [
+        ("Parcel ID", f"{ctx.parcel_id} ({ctx.quick_ref_id})" if ctx.parcel_id else "n/a"),
+        ("Record Owner", ctx.owner_name or "n/a"),
+        ("Zoning", ctx.zoning_label or "n/a"),
+        ("Rec. Plat", f"{ctx.recorded_plat_name} {ctx.rod_book_page}".strip() or "n/a"),
+        ("Acreage", ctx.acreage_text),
+        ("Courses", str(len(ctx.courses))),
+        ("Perimeter", f"{ctx.closure.perimeter:,.1f} ft" if ctx.closure else "n/a"),
+        ("Precision", ctx.closure.precision_text if ctx.closure else "n/a"),
+        ("P.O.B.", f"N {ctx.pob[1]:,.1f} / E {ctx.pob[0]:,.1f}"),
+        ("Quadrant", ctx.quarter_call or "n/a"),
+        ("Map series", ctx.str_call or "n/a"),
+    ]
+    for k, v in tract_rows:
+        ops.append(op_text(L_NOTES, (LEFT_X, _ty), k, size=4.6, ha="left"))
+        ops.append(op_text(L_NOTES, (LEFT_X + 1.05, _ty), str(v)[:25], size=4.6, ha="left",
                            bold=True))
-        _ty -= 0.235
-    ops.append(op_text(L_NOTES, (LEFT_X, _ty - 0.15), "Boundary source:", size=4.8, ha="left"))
-    for i, chunk in enumerate(_wrap(ctx.boundary_source or "n/a", 30)[:5]):
-        ops.append(op_text(L_NOTES, (LEFT_X, _ty - 0.38 - i * 0.20), chunk, size=4.6,
+        _ty -= 0.21
+    ops.append(op_text(L_NOTES, (LEFT_X, _ty - 0.10), "Boundary source:", size=4.6, ha="left"))
+    for i, chunk in enumerate(_wrap(ctx.boundary_source or "n/a", 30)[:4]):
+        ops.append(op_text(L_NOTES, (LEFT_X, _ty - 0.30 - i * 0.18), chunk, size=4.4,
                            ha="left"))
 
     # ── right column ─────────────────────────────────────────────
@@ -786,6 +910,8 @@ def _signature_blocks(ctx, x, y, w, h):
         ops.append(op_text(L_SIGN, (x + 0.12, yy), role, size=5.0, ha="left", bold=True))
         yy -= 0.205
         for ln in lines:
+            if role == "OWNER(S)" and ln.startswith("Name (printed):") and ctx.owner_name:
+                ln = f"Name (printed): {ctx.owner_name}  (JoCo AIMS record owner)"
             ops.append(op_text(L_SIGN, (x + 0.16, yy), ln, size=4.4, ha="left"))
             yy -= 0.185
         yy -= 0.10

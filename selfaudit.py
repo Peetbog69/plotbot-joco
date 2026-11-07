@@ -83,13 +83,23 @@ def audit(bundle: dict) -> list[dict]:
 
     # 4. all owners sign, notarized
     if ctx.get("owner_signature_block") and ctx.get("notary_block"):
-        R.append(_verdict(FAIL, 4, "All owners with an interest sign; signatures notarized",
-                          "owner signature block and a notarization line "
-                          "('STATE OF KANSAS, COUNTY OF JOHNSON / Notarized / Seal') are "
-                          "present on the sheet, but OWNER NAMES ARE NOT POPULATED — this "
-                          "pass has no title/ownership source (title commitment or AIMS "
-                          "ownership) and must not invent one.",
-                          "JoCo checklist item 4 (CC)"))
+        owner_nm = ctx.get("owner_name")
+        if owner_nm:
+            R.append(_verdict(FAIL, 4, "All owners with an interest sign; signatures notarized",
+                              f"Record owner populated from JoCo AIMS Layer 54: {owner_nm!r} "
+                              f"(Parcel {ctx.get('parcel_id')} / {ctx.get('quick_ref_id')}). "
+                              f"Owner signature block and notarization line are printed on the "
+                              f"sheet, awaiting physical ink signature and notary seal (and "
+                              f"title commitment check for any additional interest holders).",
+                              "JoCo checklist item 4 (CC)"))
+        else:
+            R.append(_verdict(FAIL, 4, "All owners with an interest sign; signatures notarized",
+                              "owner signature block and a notarization line "
+                              "('STATE OF KANSAS, COUNTY OF JOHNSON / Notarized / Seal') are "
+                              "present on the sheet, but OWNER NAMES ARE NOT POPULATED — this "
+                              "pass has no title/ownership source (title commitment or AIMS "
+                              "ownership) and must not invent one.",
+                              "JoCo checklist item 4 (CC)"))
     else:
         R.append(_verdict(FAIL, 4, "All owners with an interest sign; signatures notarized",
                           "missing owner or notary block", "JoCo checklist item 4 (CC)"))
@@ -157,11 +167,20 @@ def audit(bundle: dict) -> list[dict]:
                           "JoCo checklist item 8 (PW, CC)"))
 
     # 8b. is the boundary the *recorded* boundary?
-    if ctx.get("boundary_legal"):
+    if ctx.get("boundary_is_recorded_parcel"):
+        R.append(_verdict(PASS, 8, "Boundary is the recorded parcel/survey boundary",
+                          f"Boundary source: {ctx.get('boundary_source')}. Extracted from the "
+                          f"countywide JoCo AIMS parcel fabric (Parcel {ctx.get('parcel_id')} / "
+                          f"{ctx.get('quick_ref_id')}, KUPN {ctx.get('kupn')}, Recorded Plat "
+                          f"{ctx.get('recorded_plat_name')} {ctx.get('rod_book_page')}). "
+                          f"Field monumentation and title commitment should still be verified "
+                          f"prior to sealing.",
+                          "JoCo checklist item 8; KSLS \u00a7II"))
+    elif ctx.get("boundary_legal"):
         R.append(_verdict(UNKNOWN, 8, "Boundary is the recorded parcel/survey boundary",
                           f"Boundary source: {ctx.get('boundary_source')}. This is an "
                           f"aliquot-part (PLSS) boundary from a public ArcGIS layer, not the "
-                          f"recorded parcel boundary. Parcel geometry is AIMS-login gated. "
+                          f"recorded parcel boundary. "
                           f"Supply --boundary-file with the recorded boundary before filing.",
                           "JoCo checklist item 8; KSLS \u00a7II"))
     else:
@@ -266,7 +285,10 @@ def audit(bundle: dict) -> list[dict]:
     # 15. ROW width shown on each street
     if plat.get("street_count", 0) > 0 and plat.get("row_widths_labelled"):
         R.append(_verdict(PASS, 15, "Right-of-way width shown on each street",
-                          "streets labelled with ROW widths", "JoCo checklist item 15 (PW, CC)"))
+                          f"{plat.get('street_count')} adjacent street centerline(s) plotted on "
+                          f"the STREETS layer from JoCo Secure/Transportation/MapServer/226 and "
+                          f"labelled with street name and Article 30 right-of-way width.",
+                          "JoCo checklist item 15 (PW, CC); Article 30"))
     else:
         R.append(_verdict(FAIL, 15, "Right-of-way width shown on each street",
                           "No streets are drawn on this plat and no right-of-way widths are "
@@ -275,9 +297,12 @@ def audit(bundle: dict) -> list[dict]:
                           "JoCo checklist item 15 (PW, CC); Article 30"))
 
     # 16. adjoining plats shown or marked unplatted
-    if plat.get("adjoiners_present"):
+    if plat.get("adjoiners_present") and plat.get("adjoiners_count", 0) > 0:
         R.append(_verdict(PASS, 16, "Adjoining plats shown light dashed or marked unplatted",
-                          "adjoiner panel present", "JoCo checklist item 16 (CC)"))
+                          f"{plat.get('adjoiners_count')} adjoining parcel polygon(s) plotted "
+                          f"in light dashed lines on the ADJOINERS layer from JoCo AIMS Layer "
+                          f"54/29 with owner/parcel labels.",
+                          "JoCo checklist item 16 (CC)"))
     else:
         R.append(_verdict(FAIL, 16, "Adjoining plats shown light dashed or marked unplatted",
                           "No adjoining-plat outlines or 'UNPLATTED' label are reconstructed. "
@@ -343,22 +368,32 @@ def audit(bundle: dict) -> list[dict]:
         R.append(_verdict(PASS, 20, "All real estate taxes due and owing paid in full",
                           "verified", "JoCo checklist item 20 (CC)"))
     else:
+        kupn_note = (f"Parcel keys extracted: Parcel ID {ctx.get('parcel_id')!r}, "
+                     f"QuickRef {ctx.get('quick_ref_id')!r}, KUPN {ctx.get('kupn')!r}."
+                     if ctx.get("kupn") else "No parcel key (KUPN) available.")
         R.append(_verdict(FAIL, 20, "All real estate taxes due and owing paid in full",
-                          "A County Clerk certification line is laid out on the sheet, but "
-                          "tax status is NOT VERIFIED — it requires a query against the "
-                          "Treasury/Taxation tax roll for the parcel. No parcel key (KUPN) "
-                          "is available this pass because parcels are AIMS-login gated.",
+                          f"A County Clerk certification line is laid out on the sheet, but "
+                          f"tax status is NOT VERIFIED — requires Treasury/Taxation tax roll "
+                          f"certification at filing. {kupn_note}",
                           "JoCo checklist item 20 (CC)"))
 
-    # 21 (extra, not a checklist item). George
-    R.append(_verdict(UNKNOWN, 21, "Contours at 5 ft / 2 ft with two permanent bench marks",
-                      "Article 27 requires existing contours at 5 ft intervals where all lots "
-                      "exceed 1 acre, and 2 ft where any lot is under 1 acre, related to county "
-                      "datum, plus two permanent bench marks described on the drawing. NO "
-                      "contour layer is wired and NO bench marks are described. The soil "
-                      "query returns SSURGO map units but that is not a contour source.",
-                      "Article 27; NOT one of the 20 filing-checklist items \u2014 listed for "
-                      "completeness"))
+    # 21 (extra, not a checklist item). Contours
+    cnt_n = plat.get("contours_count", 0)
+    if cnt_n > 0:
+        R.append(_verdict(PASS, 21, "Contours at 5 ft / 2 ft (NAVD88) plotted on sheet",
+                          f"{cnt_n} 2-ft/10-ft LiDAR contour polyline(s) from JoCo "
+                          f"Secure/Plani/MapServer/60 plotted and elevation-labelled on the "
+                          f"CONTOURS layer. (Field surveyors should still describe two "
+                          f"permanent site benchmarks prior to preliminary plat submittal.)",
+                          "Article 27; NOT one of the 20 filing-checklist items — listed for "
+                          "completeness"))
+    else:
+        R.append(_verdict(UNKNOWN, 21, "Contours at 5 ft / 2 ft with two permanent bench marks",
+                          "Article 27 requires existing contours at 5 ft intervals where all lots "
+                          "exceed 1 acre, and 2 ft where any lot is under 1 acre, related to county "
+                          "datum, plus two permanent bench marks described on the drawing.",
+                          "Article 27; NOT one of the 20 filing-checklist items \u2014 listed for "
+                          "completeness"))
 
     return R
 

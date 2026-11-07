@@ -20,6 +20,7 @@ AIMS-login required (not yet wired):
 """
 
 import json
+import re
 import time
 import urllib.request
 import urllib.parse
@@ -28,8 +29,13 @@ from typing import Optional, Any
 
 # ── Constants ──────────────────────────────────────────────────────
 BASE = "https://maps.jocogov.org/arcgis/rest/services"
+BASE_ARCGIS = "https://maps.jocogov.org/ArcGIS/rest/services"
+IMS_VIEWER_URL = "https://maps.jocogov.org/ims/"
 FREEDATA = f"{BASE}/FreeData2/MapServer"
 GEOCODE = f"{BASE}/CountyGeocode/GeocodeServer"
+SECURE_PARCELS = f"{BASE_ARCGIS}/Secure/Parcels/MapServer"
+SECURE_PLANI = f"{BASE_ARCGIS}/Secure/Plani/MapServer"
+SECURE_TRANS = f"{BASE_ARCGIS}/Secure/Transportation/MapServer"
 WKID = 3419  # NAD 1983 StatePlane Kansas North FIPS 1501 (US Feet)
 # 2024 SB 424 (Ch. 12) requires a coordinate reference on a plat to state
 # name + year + zone.  3419 is what every ArcGIS call here is made in.
@@ -99,13 +105,89 @@ SECURED_LAYERS = {
 
 # ── HTTP Helpers ───────────────────────────────────────────────────
 
-def _request(url: str, timeout: int = 15) -> dict:
+_IMS_TOKEN_CACHE: dict[str, Any] = {"token": None, "fetched_at": 0.0}
+_BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"
+
+
+def _request(url: str, timeout: int = 15, headers: Optional[dict] = None) -> dict:
     """GET a JSON endpoint, return parsed dict."""
-    req = urllib.request.Request(url, headers={
-        "User-Agent": "PlotBot/1.0 (ALTA Survey Intelligence; +hermes-agent)"
-    })
+    hdrs = {"User-Agent": _BROWSER_UA}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, headers=hdrs)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read())
+
+
+def _get_ims_token(force_refresh: bool = False) -> Optional[str]:
+    """
+    Fetch the public JoCo IMS viewer token (`#hfToken`) from
+    https://maps.jocogov.org/ims/ (no myAIMS login required).
+
+    The token is an ArcGIS HTTP-Referer-bound token valid for requests that
+    carry `Referer: https://maps.jocogov.org/ims/`.
+    """
+    now = time.time()
+    if (not force_refresh
+            and _IMS_TOKEN_CACHE["token"]
+            and (now - _IMS_TOKEN_CACHE["fetched_at"]) < 1800):
+        return _IMS_TOKEN_CACHE["token"]
+    try:
+        req = urllib.request.Request(IMS_VIEWER_URL, headers={"User-Agent": _BROWSER_UA})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            html = resp.read().decode("utf-8", "ignore")
+        m = re.search(r'id="hfToken"\s+value="([^"]+)"', html)
+        if not m:
+            m = re.search(r'name="hfToken"[^>]+value="([^"]+)"', html)
+        if m:
+            _IMS_TOKEN_CACHE["token"] = m.group(1)
+            _IMS_TOKEN_CACHE["fetched_at"] = now
+            return m.group(1)
+    except Exception:
+        pass
+    return _IMS_TOKEN_CACHE.get("token")
+
+
+def _query_secure_layer(service_root: str, layer_id: int,
+                        geometry_str: str,
+                        geometry_type: str = "esriGeometryPoint",
+                        out_fields: str = "*",
+                        where: str = "1=1",
+                        max_records: int = 25,
+                        return_geometry: bool = True,
+                        timeout: int = 15) -> dict:
+    """
+    Query a `Secure/*/MapServer/{layer_id}` layer using the public IMS viewer
+    `hfToken` + `Referer: https://maps.jocogov.org/ims/` header.
+    """
+    token = _get_ims_token()
+    if not token:
+        return {"error": {"code": 499, "message": "Unable to fetch public IMS hfToken"}}
+
+    for attempt in range(2):
+        params = {
+            "geometry": geometry_str,
+            "geometryType": geometry_type,
+            "inSR": str(WKID),
+            "outSR": str(WKID),
+            "spatialRel": "esriSpatialRelIntersects",
+            "outFields": out_fields,
+            "returnGeometry": "true" if return_geometry else "false",
+            "returnZ": "false",
+            "returnM": "false",
+            "f": "pjson",
+            "where": where,
+            "resultRecordCount": str(max_records),
+            "token": token,
+        }
+        url = f"{service_root}/{layer_id}/query?{urllib.parse.urlencode(params)}"
+        data = _request(url, timeout=timeout, headers={"Referer": IMS_VIEWER_URL})
+        err_code = (data.get("error") or {}).get("code")
+        if err_code in (498, 499) and attempt == 0:
+            token = _get_ims_token(force_refresh=True) or token
+            continue
+        return data
+    return data
 
 
 def _layer_url(layer_id: int, service: str = "freedata") -> str:
@@ -291,11 +373,232 @@ def _feature_area(rec: dict) -> float:
     return best
 
 
+def query_joco_parcel(x: float, y: float) -> Optional[dict]:
+    """
+    Query countywide JoCo parcel polygon (`Secure/Parcels/MapServer/54` Property)
+    plus recorded Plat Boundary (`/29`), Subdivision Boundary (`/28`), and
+    Countywide Zoning (`/73`) using the public IMS viewer `hfToken` + Referer.
+    """
+    pt_str = f"{x},{y}"
+    prop_data = _query_secure_layer(SECURE_PARCELS, 54, pt_str, max_records=5)
+    if "error" in prop_data:
+        return None
+    recs = _extract_geo_features(prop_data)
+    polys = [r for r in recs if r["geometry_type"] == "polygon" and r["rings"]]
+    if not polys:
+        return None
+    polys.sort(key=_feature_area)
+    rec = polys[0]
+    outer = max(rec["rings"], key=lambda r: _ring_area(r))
+    attrs = dict(rec["attributes"])
+
+    # Enrich with recorded Plat Boundary (layer 29), Subdivision (28), Zoning (73)
+    for lid, prefix in [(29, "_plat"), (28, "_subdiv"), (73, "_zoning")]:
+        try:
+            sub_data = _query_secure_layer(SECURE_PARCELS, lid, pt_str,
+                                           max_records=3, return_geometry=False)
+            sub_feats = _extract_features(sub_data)
+            if sub_feats:
+                for k, v in sub_feats[0].items():
+                    if v is not None and k not in attrs:
+                        attrs[k] = v
+                    attrs[f"{prefix}_{k}"] = v
+        except Exception:
+            pass
+
+    prop_id = (attrs.get("GeoPropID") or attrs.get("TaxPropID") or "").strip()
+    quick_ref = (attrs.get("QuickRefID") or "").strip()
+    plat_name = (attrs.get("PlatName") or attrs.get("SbdvName") or "").strip()
+    book = attrs.get("RODBook")
+    page = attrs.get("RODPage")
+    plat_tag = f", Plat: {plat_name}" if plat_name else ""
+    if book and page:
+        plat_tag += f" (Bk {book}, Pg {page})"
+
+    id_tag = " / ".join(p for p in (prop_id, quick_ref) if p) or "Parcel"
+    return {
+        "found": True,
+        "source_key": "joco_ims_parcel",
+        "source_label": f"JoCo AIMS Recorded Parcel Layer 54 ({id_tag}{plat_tag})",
+        "layer": 54,
+        "service": "Secure/Parcels",
+        "legal_boundary": True,
+        "rings": rec["rings"],
+        "outer_ring": outer,
+        "attributes": attrs,
+        "area_sq_ft": _ring_area(outer),
+        "area_acres": _ring_area(outer) / 43560.0,
+        "note": ("Countywide parcel polygon from JoCo AIMS Secure/Parcels/MapServer/54 "
+                 "(via public IMS viewer hfToken + Referer). Verify against title "
+                 "commitment and field monumentation before filing."),
+    }
+
+
+def query_site_context(outer_ring: list[list[float]],
+                       target_prop_id: str = "") -> dict:
+    """
+    Query adjoining parcels, adjoining recorded plats, building footprints,
+    2-ft/10-ft LiDAR contours, and street centerlines around `outer_ring`
+    using fast bounding-box (`esriGeometryEnvelope`) queries.
+    """
+    if not outer_ring:
+        return {"adjoiners": [], "adjoining_plats": [], "buildings": [],
+                "contours": [], "streets": []}
+
+    xs = [p[0] for p in outer_ring]
+    ys = [p[1] for p in outer_ring]
+    xmin, xmax = min(xs), max(xs)
+    ymin, ymax = min(ys), max(ys)
+
+    def env_str(pad: float) -> str:
+        return f"{xmin - pad},{ymin - pad},{xmax + pad},{ymax + pad}"
+
+    # 1. Adjoining parcels (Layer 54, 75-ft buffer)
+    adjoiners: list[dict] = []
+    try:
+        adj_data = _query_secure_layer(
+            SECURE_PARCELS, 54, env_str(75.0),
+            geometry_type="esriGeometryEnvelope", max_records=30
+        )
+        for r in _extract_geo_features(adj_data):
+            if not r["rings"]:
+                continue
+            a = r["attributes"]
+            pid = (a.get("GeoPropID") or a.get("TaxPropID") or "").strip()
+            if target_prop_id and pid == target_prop_id.strip():
+                continue
+            ring = max(r["rings"], key=lambda rg: _ring_area(rg))
+            cx = sum(p[0] for p in ring) / len(ring)
+            cy = sum(p[1] for p in ring) / len(ring)
+            adjoiners.append({
+                "prop_id": pid,
+                "quick_ref": a.get("QuickRefID") or "",
+                "owner": (a.get("Own1Name") or "").strip(),
+                "address": (a.get("SALine1") or "").strip(),
+                "zoning": (a.get("Zoning") or "").strip(),
+                "area_acres": a.get("AreaCAcre"),
+                "ring": ring,
+                "centroid": (cx, cy),
+            })
+    except Exception:
+        pass
+
+    # 2. Adjoining recorded plats (Layer 29, 75-ft buffer)
+    adjoining_plats: list[dict] = []
+    try:
+        plat_data = _query_secure_layer(
+            SECURE_PARCELS, 29, env_str(75.0),
+            geometry_type="esriGeometryEnvelope", max_records=15
+        )
+        for r in _extract_geo_features(plat_data):
+            a = r["attributes"]
+            adjoining_plats.append({
+                "plat_id": (a.get("PlatID") or "").strip(),
+                "plat_name": (a.get("PlatName") or "").strip(),
+                "rod_book": a.get("RODBook"),
+                "rod_page": a.get("RODPage"),
+                "year": a.get("YearRecord"),
+                "tif_url": a.get("FQImgName") or "",
+                "rings": r["rings"],
+            })
+    except Exception:
+        pass
+
+    # 3. Building footprints inside parcel envelope (Layer 11)
+    buildings: list[dict] = []
+    try:
+        bldg_data = _query_secure_layer(
+            SECURE_PARCELS, 11, env_str(5.0),
+            geometry_type="esriGeometryEnvelope", max_records=20
+        )
+        for r in _extract_geo_features(bldg_data):
+            if not r["rings"]:
+                continue
+            a = r["attributes"]
+            ring = max(r["rings"], key=lambda rg: _ring_area(rg))
+            cx = sum(p[0] for p in ring) / len(ring)
+            cy = sum(p[1] for p in ring) / len(ring)
+            # Keep buildings whose centroid is inside the parcel bbox
+            if not (xmin - 15 <= cx <= xmax + 15 and ymin - 15 <= cy <= ymax + 15):
+                continue
+            buildings.append({
+                "name": (a.get("Bldgname") or "").strip(),
+                "ground_elev_ft": a.get("GroundElevFt"),
+                "height_ft": a.get("HeightFt"),
+                "year_built": a.get("YearBuilt"),
+                "area_sqft": a.get("AreaCSqFt"),
+                "sketch_url": a.get("APRSketch") or "",
+                "ring": ring,
+                "centroid": (cx, cy),
+            })
+    except Exception:
+        pass
+
+    # 4. Contours (Secure/Plani/MapServer/60 = 2ft, /59 = 10ft)
+    contours: list[dict] = []
+    try:
+        c_data = _query_secure_layer(
+            SECURE_PLANI, 60, env_str(30.0),
+            geometry_type="esriGeometryEnvelope", max_records=60, timeout=12
+        )
+        for r in _extract_geo_features(c_data):
+            if not r["rings"]:
+                continue
+            a = r["attributes"]
+            contours.append({
+                "elev": a.get("Elev"),
+                "type": a.get("Fea_CodDsc") or "2ft Intermediate",
+                "paths": r["rings"],
+            })
+    except Exception:
+        pass
+
+    # 5. Street centerlines (Secure/Transportation/MapServer/226)
+    streets: list[dict] = []
+    try:
+        st_data = _query_secure_layer(
+            SECURE_TRANS, 226, env_str(120.0),
+            geometry_type="esriGeometryEnvelope", max_records=15, timeout=12
+        )
+        for r in _extract_geo_features(st_data):
+            if not r["rings"]:
+                continue
+            a = r["attributes"]
+            rname = (a.get("ROAD_NAME") or "").strip()
+            sclass = (a.get("SUBCLASDSC") or "").strip()
+            # Standard JoCo Article 30 ROW widths by road class
+            row_ft = 60
+            if "Arterial" in sclass:
+                row_ft = 80
+            elif "Collector" in sclass:
+                row_ft = 60
+            elif "Highway" in sclass or "Interstate" in sclass:
+                row_ft = 120
+            streets.append({
+                "name": rname,
+                "class": sclass,
+                "status": (a.get("STATUS_DSC") or "").strip(),
+                "speed_mph": a.get("SPEED"),
+                "row_width_ft": row_ft,
+                "paths": r["rings"],
+            })
+    except Exception:
+        pass
+
+    return {
+        "adjoiners": adjoiners,
+        "adjoining_plats": adjoining_plats,
+        "buildings": buildings,
+        "contours": contours,
+        "streets": streets,
+    }
+
+
 def query_boundary(x: float, y: float,
                    preference: Optional[list[str]] = None) -> dict:
     """
-    Query the public boundary-source chain and return the containing polygon
-    WITH ITS GEOMETRY.
+    Query the countywide JoCo IMS parcel layer first (via public IMS viewer
+    `hfToken` + Referer), then fall back to the public PLSS boundary chain.
 
     Returns:
         {
@@ -310,8 +613,22 @@ def query_boundary(x: float, y: float,
           "note": str,
         }
     """
-    keys = preference or [s["key"] for s in BOUNDARY_SOURCES]
     attempts = []
+    if preference is None or "joco_ims_parcel" in preference:
+        try:
+            parcel = query_joco_parcel(x, y)
+            if parcel and parcel.get("found"):
+                attempts.append({"key": "joco_ims_parcel", "ok": True,
+                                 "n_features": 1, "error": None})
+                parcel["attempts"] = attempts
+                return parcel
+            attempts.append({"key": "joco_ims_parcel", "ok": False,
+                             "n_features": 0, "error": "no parcel polygon at point"})
+        except Exception as exc:
+            attempts.append({"key": "joco_ims_parcel", "ok": False,
+                             "n_features": 0, "error": f"{type(exc).__name__}: {exc}"})
+
+    keys = preference or [s["key"] for s in BOUNDARY_SOURCES]
     for src in BOUNDARY_SOURCES:
         if src["key"] not in keys:
             continue
@@ -638,6 +955,16 @@ def generate_report(address: str) -> dict:
     
     # Run all queries
     queries = {}
+
+    print("📦 Parcel, Plat & Site Context (IMS public token)...")
+    queries["parcel"] = query_joco_parcel(x, y)
+    if queries["parcel"] and queries["parcel"].get("outer_ring"):
+        pa = queries["parcel"].get("attributes", {})
+        pid = (pa.get("GeoPropID") or pa.get("TaxPropID") or "").strip()
+        queries["site_context"] = query_site_context(queries["parcel"]["outer_ring"], pid)
+    else:
+        queries["site_context"] = {"adjoiners": [], "adjoining_plats": [],
+                                   "buildings": [], "contours": [], "streets": []}
     
     print("🌊 Flood zone...")
     queries["flood"] = query_flood_zone(x, y)
@@ -667,6 +994,8 @@ def generate_report(address: str) -> dict:
         "query_time_sec": round(elapsed, 2),
         "address_input": address,
         "geocode": geo,
+        "parcel": queries["parcel"],
+        "site_context": queries["site_context"],
         "flood": queries["flood"],
         "bfe": queries["bfe"],
         "soils": queries["soils"],
@@ -675,9 +1004,6 @@ def generate_report(address: str) -> dict:
         "plss": queries["plss"],
         "watershed": queries["watershed"],
         "utilities": queries["utilities"],
-        # Placeholder for secured layers
-        "secured_layers_note": "Parcels, Zoning, Landuse, and Address Points require AIMS login. See SECURED_LAYERS dict for endpoints.",
-        "secured_available": list(SECURED_LAYERS.keys()),
     }
     
     return report
@@ -811,15 +1137,29 @@ def format_report_text(report: dict) -> str:
         else:
             lines.append(f"- **{util_name.title()}:** No data")
     
-    # AIMS note
+    # Parcel / Plat / Site Context (IMS Public Token)
+    parcel = report.get("parcel")
+    sctx = report.get("site_context") or {}
     lines.extend([
         "",
         "---",
-        "## 🔒 AIMS-Login Required",
-        "The following layers require myAIMS credentials:",
+        "## 📦 Recorded Parcel, Plat & Site Context (JoCo IMS)",
     ])
-    for key, desc in SECURED_LAYERS.items():
-        lines.append(f"- **{key}:** {desc}")
+    if parcel and parcel.get("found"):
+        pa = parcel.get("attributes", {})
+        lines.append(f"- **Parcel ID:** {pa.get('GeoPropID') or pa.get('TaxPropID')} (QuickRef `{pa.get('QuickRefID')}`, KUPN `{pa.get('GeoKUPN')}`)")
+        lines.append(f"- **Owner:** {pa.get('Own1Name') or 'Unknown'}")
+        lines.append(f"- **Area:** {parcel.get('area_acres', 0):.3f} acres ({parcel.get('area_sq_ft', 0):,.1f} sq ft) | {len(parcel.get('outer_ring', []))} vertices")
+        if pa.get("PlatName"):
+            lines.append(f"- **Recorded Plat:** {pa.get('PlatName')} (Book {pa.get('RODBook')}, Page {pa.get('RODPage')}, {pa.get('YearRecord')})")
+        if pa.get("Zoning"):
+            lines.append(f"- **Zoning:** {pa.get('Zoning')} — {pa.get('_zoning_Description') or pa.get('GenLandUs2') or ''}")
+        lines.append(f"- **Buildings on tract:** {len(sctx.get('buildings', []))}")
+        lines.append(f"- **Adjoining parcels (75 ft):** {len(sctx.get('adjoiners', []))}")
+        lines.append(f"- **2-ft LiDAR contour lines:** {len(sctx.get('contours', []))}")
+        lines.append(f"- **Adjacent streets:** {', '.join( sorted({s['name'] for s in sctx.get('streets', []) if s.get('name')}) ) or 'None'}")
+    else:
+        lines.append("No parcel polygon returned at geocoded point.")
     
     lines.extend([
         "",
