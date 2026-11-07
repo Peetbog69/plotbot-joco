@@ -368,12 +368,17 @@ def build_sheet(ctx: PlatContext) -> list[dict]:
                 too_close_adj = any(math.hypot(tp_a[0] - ap[0], tp_a[1] - ap[1]) < 1.15 for ap in placed_adj_pts)
                 if not _point_in_poly(ft_chk, ring) and not too_close_mon and not too_close_adj:
                     lbl = (adj.get("owner") or adj.get("prop_id") or "ADJOINING TRACT")[:26]
-                    sub_lbl = (adj.get("address") or adj.get("prop_id") or "")[:24]
+                    addr_s = (adj.get("address") or adj.get("prop_id") or "")[:18]
+                    abk = adj.get("rod_book")
+                    apg = adj.get("rod_page")
+                    bk_s = (f"PLAT BK. {abk}, PG. {apg}" if (abk and apg)
+                            else (f"PLAT {ctx.rod_book_page.strip('()').upper()}" if ctx.rod_book_page else ""))
+                    sub_lbl = f"{addr_s}  |  {bk_s}".strip(" |") if (addr_s or bk_s) else ""
                     ops.append(op_text(L_ADJOINER, (tp_a[0], tp_a[1] + 0.11),
                                        lbl, size=5.8, color="#4a463f", bold=True))
                     if sub_lbl:
                         ops.append(op_text(L_ADJOINER, (tp_a[0], tp_a[1] - 0.10),
-                                           f"({sub_lbl})", size=5.2, color="#5a564e"))
+                                           f"({sub_lbl})", size=5.1, color="#5a564e", bold=True))
                     placed_adj_pts.append(tp_a)
                     labeled_adj += 1
 
@@ -468,14 +473,19 @@ def build_sheet(ctx: PlatContext) -> list[dict]:
         stamp_xy = (tc_in[0] - draw_w * 0.14, tc_in[1] + draw_h * 0.22)
         if not _point_in_poly((x0 + (stamp_xy[0] - ox) * scale, y0 + (stamp_xy[1] - oy) * scale), ring):
             stamp_xy = tc_in
-        ops.append(op_text(L_BOUNDARY, (stamp_xy[0], stamp_xy[1] + 0.28),
+        ops.append(op_text(L_BOUNDARY, (stamp_xy[0], stamp_xy[1] + 0.36),
                            "SUBJECT TRACT", size=8.2, color="#141210", bold=True))
-        ops.append(op_text(L_BOUNDARY, (stamp_xy[0], stamp_xy[1] + 0.02),
+        ops.append(op_text(L_BOUNDARY, (stamp_xy[0], stamp_xy[1] + 0.12),
                            f"{ctx.acreage_text.upper()}  ({ctx.acreage_sqft:,.0f} SQ. FT.)",
                            size=7.0, color="#141210", bold=True))
+        if ctx.recorded_plat_name or ctx.rod_book_page:
+            plat_stamp = f"{ctx.recorded_plat_name[:24]} — {ctx.rod_book_page.strip('()').upper()}".strip(" —")
+            ops.append(op_text(L_BOUNDARY, (stamp_xy[0], stamp_xy[1] - 0.12),
+                               plat_stamp, size=6.4, color="#141210", bold=True))
         if ctx.owner_name:
-            ops.append(op_text(L_BOUNDARY, (stamp_xy[0], stamp_xy[1] - 0.22),
-                               f"OWNER: {ctx.owner_name[:28]}", size=6.0, color="#2b2823"))
+            ops.append(op_text(L_BOUNDARY, (stamp_xy[0], stamp_xy[1] - 0.34),
+                               f"OWNER: {ctx.owner_name[:28]}  (PARCEL: {ctx.parcel_id})",
+                               size=5.8, color="#2b2823", bold=True))
 
         # ── bearings + distances on each course (item 14) ────────
         # Compute outward normal relative to parcel centroid so bearing & distance
@@ -574,7 +584,8 @@ def build_sheet(ctx: PlatContext) -> list[dict]:
         ("Parcel ID", f"{ctx.parcel_id} ({ctx.quick_ref_id})" if ctx.parcel_id else "n/a"),
         ("Record Owner", ctx.owner_name or "n/a"),
         ("Zoning", ctx.zoning_label or "n/a"),
-        ("Rec. Plat", f"{ctx.recorded_plat_name} {ctx.rod_book_page}".strip() or "n/a"),
+        ("Rec. Plat", ctx.recorded_plat_name or "n/a"),
+        ("Book / Page", ctx.rod_book_page.strip("()") if ctx.rod_book_page else "n/a"),
         ("Acreage", ctx.acreage_text),
         ("Courses", str(len(ctx.courses))),
         ("Perimeter", f"{ctx.closure.perimeter:,.1f} ft" if ctx.closure else "n/a"),
@@ -585,9 +596,9 @@ def build_sheet(ctx: PlatContext) -> list[dict]:
     ]
     for k, v in tract_rows:
         ops.append(op_text(L_NOTES, (LEFT_X, _ty), k, size=4.6, ha="left"))
-        ops.append(op_text(L_NOTES, (LEFT_X + 1.05, _ty), str(v)[:25], size=4.6, ha="left",
+        ops.append(op_text(L_NOTES, (LEFT_X + 1.05, _ty), str(v)[:28], size=4.6, ha="left",
                            bold=True))
-        _ty -= 0.21
+        _ty -= 0.20
     ops.append(op_text(L_NOTES, (LEFT_X, _ty - 0.10), "Boundary source:", size=4.6, ha="left"))
     for i, chunk in enumerate(_wrap(ctx.boundary_source or "n/a", 30)[:4]):
         ops.append(op_text(L_NOTES, (LEFT_X, _ty - 0.30 - i * 0.18), chunk, size=4.4,

@@ -494,6 +494,7 @@ def query_site_context(outer_ring: list[list[float]],
             a = r["attributes"]
             adjoining_plats.append({
                 "plat_id": (a.get("PlatID") or "").strip(),
+                "sub_code": (a.get("SubCode") or "").strip(),
                 "plat_name": (a.get("PlatName") or "").strip(),
                 "rod_book": a.get("RODBook"),
                 "rod_page": a.get("RODPage"),
@@ -503,6 +504,22 @@ def query_site_context(outer_ring: list[list[float]],
             })
     except Exception:
         pass
+
+    # Enrich each adjoiner with its Recorded Plat Name, Book, and Page
+    for adj in adjoiners:
+        pid = adj.get("prop_id") or ""
+        matched_plat = None
+        for pl in adjoining_plats:
+            pid_prefix = pid[:6].strip()
+            if (pl.get("sub_code") and pid.startswith(pl["sub_code"])) or (
+                pl.get("plat_id") and pid_prefix and pl["plat_id"].startswith(pid_prefix)
+            ) or (pid_prefix and pl.get("plat_id", "")[2:6] == pid_prefix[2:6]):
+                matched_plat = pl
+                break
+        if matched_plat:
+            adj["plat_name"] = matched_plat.get("plat_name") or ""
+            adj["rod_book"] = matched_plat.get("rod_book")
+            adj["rod_page"] = matched_plat.get("rod_page")
 
     # 3. Building footprints inside parcel envelope (Layer 11)
     buildings: list[dict] = []
