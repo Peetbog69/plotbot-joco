@@ -222,12 +222,94 @@ def audit_bundle(ctx, files: dict, legal_text: str) -> dict:
     }
 
 
+ZOOM_XLIM = (30, 310)   # Greene DXF drawing window, model units
+ZOOM_YLIM = (120, 600)
+
+
+def zoom_limits_ok(xlim: tuple, ylim: tuple) -> bool:
+    """Guard against an inverted or zero-area mobile zoom viewport."""
+    x0, x1 = xlim
+    y0, y1 = ylim
+    return x1 > x0 and y1 > y0
+
+
+def is_greene_county(address: str) -> bool:
+    # Detection is best-effort. An unrecognized address stays on the JoCo path,
+    # where the existing router/audit will refuse it cleanly instead of crash.
+    try:
+        import query_router as qr
+
+        return qr.detect(address).jurisdiction == "greene"
+    except Exception:
+        return False
+
+
+def run_greene_pipeline(address: str, out_dir: str = OUT_DEFAULT) -> int:
+    import query_router as qr
+    import greene_dxf as gd
+    import greene_render as gr
+
+    os.makedirs(out_dir, exist_ok=True)
+    slug = slugify(address)
+    print(f"\n=== Routing to Greene County / Springfield MO Engine ===")
+    report = qr.route(address)
+    
+    dxf_path = os.path.join(out_dir, f"{slug}.dxf")
+    res_path = gd.create_plat(report, dxf_path)
+    if "ERROR" in str(res_path):
+        print(f"Error generating Greene DXF: {res_path}")
+        return 1
+
+    # Render full 24x36 sheet preview
+    png_path = os.path.join(out_dir, f"{slug}_preview.png")
+    # Render parcel-focused crop for mobile reading
+    zoom_png_path = os.path.join(out_dir, f"{slug}_zoom.png")
+    # Full sheet and phone zoom are independent: a failed preview must not
+    # silently take the other view down with it. Both come from this run's DXF.
+    pdf_path = os.path.join(out_dir, f"{slug}.pdf")
+    try:
+        gr.render(dxf_path, png_path, zoom=False)
+        gr.render(dxf_path, pdf_path, zoom=False, fmt="pdf")
+    except Exception as e:
+        print("Warning: could not render full-sheet vellum preview: %s" % e)
+
+    try:
+        gr.render(dxf_path, zoom_png_path, zoom=True)
+    except Exception as e:
+        print("Warning: could not render mobile zoom view: %s" % e)
+
+    parcels = report.get("parcel", {}).get("parcels", [])
+    p = parcels[0] if parcels else {}
+    print(f"\n=== {address} ===")
+    print(f"  jurisdiction    : Greene County / Springfield, MO (EPSG:102698)")
+    print(f"  PIN             : {p.get('PIN', 'N/A')}")
+    print(f"  Owner           : {p.get('OWN1', 'N/A')}")
+    print(f"  Subdivision     : {p.get('SUBDIV', 'N/A')}")
+    print(f"  scale           : 1 in = {gd.LAST_SHEET.get('scale', 10):.0f} ft")
+    print(f"  style           : {gd.LAST_SHEET.get('style', 'greene_vellum')}")
+    print(f"  dxf             : {dxf_path} ({os.path.getsize(dxf_path):,} bytes)")
+    if os.path.exists(pdf_path):
+        print(f"  pdf             : {pdf_path} ({os.path.getsize(pdf_path):,} bytes)")
+    if os.path.exists(png_path):
+        print(f"  preview         : {png_path} ({os.path.getsize(png_path):,} bytes)")
+    else:
+        print("  preview         : NOT RENDERED")
+    if os.path.exists(zoom_png_path):
+        print(f"  mobile zoom     : {zoom_png_path} ({os.path.getsize(zoom_png_path):,} bytes)")
+    else:
+        print("  mobile zoom     : NOT RENDERED")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("address")
     ap.add_argument("--out", default=OUT_DEFAULT)
     ap.add_argument("--no-audit", action="store_true")
     args = ap.parse_args()
+
+    if is_greene_county(args.address):
+        return run_greene_pipeline(args.address, args.out)
 
     ctx, geo = build_context(args.address)
     slug = slugify(args.address)

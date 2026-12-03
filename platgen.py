@@ -75,6 +75,41 @@ L_CONTOUR = "CONTOURS"
 L_ADJOINER = "ADJOINERS"
 L_STREET = "STREETS"
 
+# ── mobile readability contract (Sprint 9) ─────────────────────────
+# The drafted sheet is rendered ONCE with these enlargements; the mobile tract
+# zoom PNG is a crop of that same render. Scaling is therefore applied exactly
+# once -- never compounded by a second render pass.
+MOBILE_TEXT_SCALE = 2.10          # bearings, monuments, POB: the 2.1x lane
+_TRACT_CROP_FRACTIONS = (0.19, 0.27, 0.66, 0.66)  # L, T, R, B
+_MIN_CROP_PX = 16
+
+
+def mobile_text_scale(layer: str, raw_size: float) -> float:
+    """Enlargement for one text op. Pure, so it can be regression-tested."""
+    raw = float(raw_size)
+    if layer in (L_BEARING, L_MONUMENT, L_POB):
+        return raw * MOBILE_TEXT_SCALE
+    if layer in (L_BUILDING, L_STREET, L_ADJOINER):
+        return raw * 1.75
+    if raw <= 5.2:
+        return raw * 1.65
+    if raw <= 7.0:
+        return raw * 1.50
+    return raw * 1.35
+
+
+def tract_crop_box(width: int, height: int) -> tuple[int, int, int, int]:
+    """Clamped pure-tract crop box; raises clearly on a degenerate image."""
+    w, h = int(width), int(height)
+    if w < _MIN_CROP_PX or h < _MIN_CROP_PX:
+        raise ValueError("image too small for tract crop: %dx%d" % (w, h))
+    fl, ft, fr, fb = _TRACT_CROP_FRACTIONS
+    left = max(0, min(int(w * fl), w - 2))
+    top = max(0, min(int(h * ft), h - 2))
+    right = max(left + 1, min(int(w * fr), w))
+    bottom = max(top + 1, min(int(h * fb), h))
+    return (left, top, right, bottom)
+
 
 # ── primitive ops ──────────────────────────────────────────────────
 
@@ -1177,13 +1212,7 @@ def render_pdf(ops: list[dict], path: str, title: str = "Final Plat"):
             ax.add_patch(c_patch)
         elif o["op"] == "text":
             raw_sz = float(o.get("size", 8))
-            # Scale up tiny panel text so it reads like real L80/L100 Leroy/hand lettering on a 30x36 sheet
-            if raw_sz <= 5.2:
-                sz = raw_sz * 1.28
-            elif raw_sz <= 7.0:
-                sz = raw_sz * 1.20
-            else:
-                sz = raw_sz * 1.12
+            sz = mobile_text_scale(layer, raw_sz)
             col = o.get("color", "#181512")
             if col in ("#000000", "black"):
                 col = "#1a1714"
@@ -1207,7 +1236,7 @@ def render_pdf(ops: list[dict], path: str, title: str = "Final Plat"):
             )
             if layer in (L_BEARING, L_BUILDING, L_CONTOUR, L_ADJOINER, L_STREET, L_MONUMENT, L_POB, L_BOUNDARY):
                 txt.set_path_effects([
-                    pe.withStroke(linewidth=3.2, foreground="#f7f2e4", alpha=0.92),
+                    pe.withStroke(linewidth=5.5, foreground="#f7f2e4", alpha=0.96),
                     pe.Normal()
                 ])
             else:
@@ -1292,5 +1321,41 @@ def write_plat(ctx: PlatContext, outdir: str, slug: str) -> dict:
         json.dump(ops, f, indent=1, default=str)
     with open(coord_path, "w") as f:
         f.write(coordinate_datasheet(ctx))
-    return {"dxf": dxf_path, "pdf": pdf_path, "ops": json_path, "coordinate_datasheet": coord_path,
-            "scale": _scale_of(ctx)}
+
+    # Auto-render the drafted sheet, then crop its pure-tract mobile view.
+    # Paths are reported only when the files actually exist; a raster failure
+    # must never advertise a PNG that is not on disk.
+    drafted_png = os.path.join(outdir, f"{slug}_drafted.png")
+    tract_zoom_png = os.path.join(outdir, f"{slug}_tract_zoom.png")
+    raster = {"status": "not_rendered", "drafted_png": None,
+              "tract_zoom_png": None, "crop_box": None, "error": None}
+    try:
+        import subprocess
+
+        subprocess.run(
+            ["pdftoppm", "-png", "-r", "150", "-singlefile", pdf_path,
+             os.path.join(outdir, f"{slug}_drafted")],
+            check=True,
+        )
+        if not os.path.isfile(drafted_png):
+            raise RuntimeError("pdftoppm produced no PNG: " + drafted_png)
+        from PIL import Image
+
+        with Image.open(drafted_png) as im:
+            box = tract_crop_box(*im.size)
+            im.crop(box).save(tract_zoom_png)
+        if not os.path.isfile(tract_zoom_png):
+            raise RuntimeError("tract crop produced no PNG: " + tract_zoom_png)
+        raster.update(status="ok", drafted_png=drafted_png,
+                      tract_zoom_png=tract_zoom_png, crop_box=list(box))
+    except Exception as e:
+        raster.update(status="failed", error="%s: %s" % (type(e).__name__, e))
+        print("Warning: could not render raster PNGs: %s" % e)
+
+    return {
+        "dxf": dxf_path, "pdf": pdf_path, "ops": json_path,
+        "coordinate_datasheet": coord_path, "scale": _scale_of(ctx),
+        "drafted_png": raster["drafted_png"],
+        "tract_zoom_png": raster["tract_zoom_png"],
+        "raster": raster,
+    }
